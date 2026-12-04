@@ -9,7 +9,7 @@ describe('model prices and selected files', () => {
     expect(pricePerMillion(null, 1000)).toBe('Not reported')
     expect(pricePerMillion(2, 0)).toBe('Not reported')
     expect(pricePerMillion(-1, 1000)).toBe('Not reported')
-  })
+  }, 30_000)
   it('encodes explicitly selected files without retaining a filesystem path', async () => {
     const [file] = await readAttachments([new File(['example'], 'trace.log')], [])
     expect(file.name).toBe('trace.log')

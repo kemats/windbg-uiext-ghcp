@@ -11,7 +11,7 @@ describe('reported metadata', () => {
     expect(credits(125_000_000, 1)).toBe('0.125 credits (partial)')
     expect(number(undefined)).toBe('Not reported')
     expect(number(0)).toBe('0')
-  })
+  }, 30_000)
   it('bounds context meters and handles unknown timestamps', () => {
     expect(percent(1360, 8000)).toBe(17)
     expect(percent(9000, 8000)).toBe(100)

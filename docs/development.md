@@ -72,6 +72,8 @@ npm --prefix web run test:e2e
 
 `CopilotSkipCliDownload=true` avoids the SDK runtime download during tests but does not skip NuGet restore. Add `--no-restore` after a separate approved-feed restore.
 
+The two unit tests that first format numbers allow 30 seconds because they exceeded Vitest's default five-second timeout on Windows ARM64 CI. Other unit tests retain the default timeout.
+
 Playwright manages its preview server and tests installed Microsoft Edge at 320, 420, and 1280 pixel widths. Browser tests use synthetic data and cannot access a debugger, authenticate, submit prompts to Copilot, or inspect the OS clipboard. `npm --prefix web run dev` starts the synthetic browser demo.
 
 CI runs for pull requests and pushes to `main`. Version tags run the same checks and publish through the protected release environment. See [Releases](releasing.md) for repository setup and publication commands, and [Validation](validation.md) for coverage boundaries and the real-host checklist.
