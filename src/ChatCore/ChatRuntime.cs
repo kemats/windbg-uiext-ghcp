@@ -14,6 +14,7 @@ public sealed partial class ChatRuntime : IChatRuntime
     private readonly object _sync = new();
     private readonly SemaphoreSlim _lifecycle = new(1, 1);
     private readonly ApprovalGate _approvals = new();
+    private readonly QuestionGate _questions = new();
     private readonly IChatLogSink _logSink;
     private readonly ILogger _logger;
     private readonly List<ChatMessage> _messages = [];
@@ -29,6 +30,7 @@ public sealed partial class ChatRuntime : IChatRuntime
     private Task? _turn;
     private string _sessionId = Guid.NewGuid().ToString("N");
     private string? _model;
+    private string? _reasoningEffort;
     private string? _error;
     private string _status = "Disconnected";
     private bool _busy;
@@ -48,7 +50,8 @@ public sealed partial class ChatRuntime : IChatRuntime
         get
         {
             lock (_sync) return new(_sessionId, _mode, _busy, _status, _error, _model, _target,
-                _messages.ToArray(), _approvals.Pending, _models, _account, _usage.Info, _usage.Turns, _sessions, _title, CurrentToolSettings());
+                _messages.ToArray(), _approvals.Pending, _models, _account, _usage.Info, _usage.Turns, _sessions, _title,
+                CurrentToolSettings(), _reasoningEffort, _questions.Pending);
         }
     }
 
@@ -58,6 +61,7 @@ public sealed partial class ChatRuntime : IChatRuntime
         _logSink = logSink;
         _logger = new ChatLogger(logSink, nameof(ChatRuntime));
         _approvals.Changed += OnApprovalsChanged;
+        _questions.Changed += Publish;
     }
     private void OnApprovalsChanged()
     {
@@ -150,9 +154,13 @@ public sealed partial class ChatRuntime : IChatRuntime
             var identity = resumeId ?? Guid.NewGuid().ToString("N");
             var client = _client ?? throw new InvalidOperationException("Not connected");
             var selectedModel = saved?.Model ?? model ?? _model ?? "auto";
+            var effort = saved?.ReasoningEffort ?? _models.FirstOrDefault(item => item.Id == selectedModel)?.DefaultReasoningEffort;
+            if (effort is not null) ValidateReasoningEffort(selectedModel, effort);
             var next = saved?.HasConversation != true
-                ? await client.CreateSessionAsync(Configure(new CreateSessionOptions { SessionId = identity, Model = selectedModel }))
-                : await client.ResumeSessionAsync(identity, Configure(new ResumeSessionOptions { Model = selectedModel, ContinuePendingWork = false }));
+                ? await client.CreateSessionAsync(Configure(new CreateSessionOptions { SessionId = identity, Model = selectedModel,
+                    Inference = new() { ReasoningEffort = effort } }))
+                : await client.ResumeSessionAsync(identity, Configure(new ResumeSessionOptions { Model = selectedModel, ContinuePendingWork = false,
+                    Inference = new() { ReasoningEffort = effort } }));
             _subscription?.Dispose();
             if (_session is not null) await _session.DisposeAsync();
             _session = next;
@@ -166,6 +174,7 @@ public sealed partial class ChatRuntime : IChatRuntime
                 _titleManuallySet = saved?.TitleManuallySet ?? false;
                 _mode = ApprovalMode.AskEveryTime;
                 _model = selectedModel;
+                _reasoningEffort = effort;
                 _error = null;
                 _target = new(false);
                 _status = "Ready";
@@ -206,6 +215,9 @@ public sealed partial class ChatRuntime : IChatRuntime
         config.Extensions.Enabled = false;
         config.Agents.IncludedBuiltInAgents = [];
         config.Permissions.OnRequest = ApprovePermissionAsync;
+        var generation = _sessionEventGeneration;
+        config.Interaction.AskUserVariant = AskUserVariant.Elicitation;
+        config.Interaction.OnElicitationRequest = context => AskUserAsync(generation, context);
         config.Hooks.Handlers = new SessionHooks
         {
             OnPreToolUse = ApproveToolAsync
@@ -232,7 +244,8 @@ public sealed partial class ChatRuntime : IChatRuntime
         {
             lock (_sync)
             {
-                var saved = new SavedSession(new(_sessionId, _title, DateTimeOffset.UtcNow), _model, _messages.ToArray(), _usage.Info, _usage.Turns, _titleManuallySet);
+                var saved = new SavedSession(new(_sessionId, _title, DateTimeOffset.UtcNow), _model, _messages.ToArray(), _usage.Info, _usage.Turns,
+                    _titleManuallySet, _reasoningEffort);
                 _store.Save(saved);
                 _sessions = _store.List();
             }
@@ -294,8 +307,9 @@ public sealed partial class ChatRuntime : IChatRuntime
             Publish();
             try
             {
-                await session.SetModelAsync(model);
-                lock (_sync) _model = model;
+                var effort = _models.First(item => item.Id == model).DefaultReasoningEffort;
+                await session.SetModelAsync(model, new SetModelOptions { ReasoningEffort = effort });
+                lock (_sync) { _model = model; _reasoningEffort = effort; }
                 await DiscoverSessionToolsAsync();
                 SaveCurrent();
             }
@@ -306,6 +320,53 @@ public sealed partial class ChatRuntime : IChatRuntime
             }
         }
         finally { _lifecycle.Release(); }
+    }
+
+    private void ValidateReasoningEffort(string? model, string effort)
+    {
+        if (!_models.Any(item => item.Id == model && item.Policy != "disabled" && item.ReasoningEfforts?.Contains(effort, StringComparer.Ordinal) == true))
+            throw new ArgumentException("This reasoning effort is not available for the selected model.");
+    }
+
+    public async Task SetReasoningEffortAsync(string effort)
+    {
+        await _lifecycle.WaitAsync();
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            var session = _session ?? throw new InvalidOperationException("Connect to Copilot first.");
+            lock (_sync)
+            {
+                if (_busy) throw new InvalidOperationException("Wait for the response before changing reasoning effort.");
+                ValidateReasoningEffort(_model, effort);
+            }
+            await session.Rpc.Model.SetReasoningEffortAsync(effort);
+            lock (_sync) _reasoningEffort = effort;
+            SaveCurrent();
+            Publish();
+        }
+        finally { _lifecycle.Release(); }
+    }
+
+    private async Task<ElicitationResult> AskUserAsync(long generation, ElicitationContext context)
+    {
+        CancellationToken token;
+        lock (_sync)
+        {
+            if (generation != _sessionEventGeneration || context.SessionId != _sessionId || !_busy ||
+                _status == "Updating tools" || _cancellation is null || _cancellation.IsCancellationRequested)
+                return new() { Action = UIElicitationResponseAction.Cancel };
+            token = _cancellation.Token;
+        }
+        try { return await _questions.RequestAsync(context, token); }
+        catch (OperationCanceledException) { return new() { Action = UIElicitationResponseAction.Cancel }; }
+        catch (Exception exception) when (exception is NotSupportedException or ArgumentException or JsonException or InvalidOperationException or KeyNotFoundException)
+        {
+            _logger.LogWarning(exception, "Could not present an SDK question");
+            lock (_sync) _error = "Question cancelled: " + exception.Message;
+            Publish();
+            return new() { Action = UIElicitationResponseAction.Cancel };
+        }
     }
 
     public async Task SendAsync(string prompt, ChatAttachment[]? attachments = null)
@@ -528,7 +589,11 @@ public sealed partial class ChatRuntime : IChatRuntime
                 UpdateMcpStatus(oauth.Data.ServerName, "needs-auth");
             else if (message is SessionUsageInfoEvent context) _usage.RecordContext(context.Data);
             else if (message is AssistantUsageEvent usage) _usage.RecordUsage(usage.Id.ToString(), usage.Data);
-            else if (message is SessionModelChangeEvent model) _model = model.Data.NewModel;
+            else if (message is SessionModelChangeEvent model)
+            {
+                _model = model.Data.NewModel;
+                _reasoningEffort = model.Data.ReasoningEffort;
+            }
             else if (message is SessionTitleChangedEvent title)
             {
                 var generated = new string((title.Data.Title ?? "").Where(character => !char.IsControl(character)).Take(120).ToArray()).Trim();
@@ -614,6 +679,15 @@ public sealed partial class ChatRuntime : IChatRuntime
 
     public bool ResolveApproval(string sessionId, string approvalId, bool approved) =>
         sessionId == _sessionId && _approvals.Resolve(approvalId, approved);
+
+    public bool ResolveQuestion(string sessionId, string questionId, string action, Dictionary<string, JsonElement>? values)
+    {
+        lock (_sync)
+        {
+            if (sessionId != _sessionId || !_busy || _cancellation is null || _cancellation.IsCancellationRequested) return false;
+            return _questions.Resolve(questionId, action, values);
+        }
+    }
 
     public async Task CancelAsync()
     {

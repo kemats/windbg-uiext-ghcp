@@ -1,5 +1,109 @@
 import { expect, test } from '@playwright/test'
 
+test('reasoning effort is session scoped and resets for new chats and model changes', async ({ page }) => {
+  await page.goto('/')
+  const effort = page.getByRole('combobox', { name: 'Reasoning effort', exact: true })
+  await expect(effort).toHaveCount(0)
+  await page.getByRole('button', { name: 'Model', exact: true }).click()
+  await page.getByRole('option', { name: 'Demo model', exact: true }).click()
+  await expect(effort).toHaveValue('medium')
+  await effort.selectOption('high')
+  await expect(effort).toBeEnabled()
+  await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Retain high effort')
+  await page.getByRole('button', { name: 'Send message', exact: true }).click()
+  await expect(effort).toBeDisabled()
+  await page.getByRole('button', { name: 'Cancel response', exact: true }).click()
+  await page.getByRole('button', { name: 'New chat', exact: true }).click()
+  await expect(effort).toHaveValue('medium')
+  await page.getByRole('button', { name: 'Session history', exact: true }).click()
+  await page.locator('.history-select').filter({ hasText: 'Retain high effort' }).click()
+  await expect(effort).toHaveValue('high')
+  await page.getByRole('button', { name: 'Model', exact: true }).click()
+  await page.getByRole('option', { name: 'Demo text model', exact: true }).click()
+  await expect(effort).toHaveCount(0)
+  await page.getByRole('button', { name: 'Model', exact: true }).click()
+  await page.getByRole('option', { name: 'Demo model', exact: true }).click()
+  await expect(effort).toHaveValue('medium')
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+})
+
+test('question forms send typed answers explicitly even in Approve all', async ({ page }, testInfo) => {
+  await page.goto('/?question=1')
+  await page.getByRole('button', { name: 'Approve all', exact: true }).click()
+  await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Ask me about the investigation')
+  await page.getByRole('button', { name: 'Send message', exact: true }).click()
+  const form = page.getByRole('region', { name: 'Question from Copilot' })
+  await expect(form).toBeVisible()
+  await expect(form.getByRole('combobox', { name: 'Include symbols (required)', exact: true })).toHaveValue('false')
+  await form.getByRole('button', { name: 'Send answers', exact: true }).click()
+  await expect(form).toBeVisible()
+  await form.getByRole('textbox', { name: 'Focus (required)', exact: true }).fill('Heap lifetime')
+  await form.getByRole('combobox', { name: 'Depth (required)', exact: true }).selectOption({ label: 'Detailed' })
+  await form.getByRole('spinbutton', { name: 'Frame count (required)', exact: true }).fill('51')
+  await form.getByRole('button', { name: 'Send answers', exact: true }).click()
+  await expect(form).toBeVisible()
+  await form.getByRole('spinbutton', { name: 'Frame count (required)', exact: true }).fill('7')
+  await form.getByRole('checkbox', { name: 'Stack', exact: true }).check()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+  await page.screenshot({ path: testInfo.outputPath('question-form.png') })
+  await form.getByRole('button', { name: 'Send answers', exact: true }).click()
+  await expect(form).toHaveCount(0)
+  const answer = page.locator('.message.assistant')
+  await expect(answer).toContainText('"focus": "Heap lifetime"')
+  await expect(answer).toContainText('"depth": "full"')
+  await expect(answer).toContainText('"frames": 7')
+  await expect(answer).toContainText('"symbols": false')
+  await expect(answer).toContainText('"stack"')
+})
+
+for (const action of ['Decline', 'Cancel', 'Cancel response']) {
+  test(`question forms support ${action} without leaking answers into a new session`, async ({ page }) => {
+    await page.goto('/?question=1')
+    await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Question cancellation')
+    await page.getByRole('button', { name: 'Send message', exact: true }).click()
+    const form = page.getByRole('region', { name: 'Question from Copilot' })
+    await form.getByRole('textbox', { name: 'Focus (required)', exact: true }).fill('Unsubmitted answer')
+    await page.getByRole('button', { name: action, exact: true }).click()
+    await expect(form).toHaveCount(0)
+    if (action !== 'Cancel response') await expect(page.locator('.message.assistant')).toContainText(action === 'Decline' ? 'declined' : 'cancelled')
+    await page.getByRole('button', { name: 'New chat', exact: true }).click()
+    await expect(page.locator('.message')).toHaveCount(0)
+    await expect(form).toHaveCount(0)
+  })
+}
+
+test('structured permissions show managed consent and keep full details collapsed', async ({ page }) => {
+  await page.addInitScript(() => {
+    let handler: ((event: { data: unknown }) => void) | undefined
+    let sequence = 0
+    const snapshot = { sessionId: 'managed-test', mode: 'ApproveAll', busy: true, status: 'Thinking', error: null, model: null,
+      target: { available: false }, messages: [], models: [], approvals: [{
+        id: 'permission', kind: 'permission', text: '{"kind":"shell","fullCommandText":"echo synthetic","extra":"full-detail-only"}',
+        requiresIndividualApproval: true, fields: [{ label: 'Command', value: 'echo synthetic' }, { label: 'Purpose', value: 'Run a synthetic command' }],
+      }] }
+    Object.assign(window, { chrome: { webview: {
+      addEventListener: (_type: string, callback: typeof handler) => { handler = callback }, removeEventListener: () => {},
+      postMessage: (request: { type: string; approvalId?: string; approved?: boolean }) => {
+        if (request.type === 'approval' && request.approvalId === 'permission') {
+          snapshot.approvals = []; snapshot.busy = false
+          snapshot.status = request.approved ? 'Unexpected approval' : 'Explicitly denied'
+        }
+        handler?.({ data: { version: 1, sequence: ++sequence, type: 'snapshot', payload: structuredClone(snapshot) } })
+      },
+    } } })
+  })
+  await page.goto('/')
+  const approval = page.getByRole('region', { name: 'Tool permission approval' })
+  await expect(approval).toContainText('Managed policy requires your individual approval')
+  await expect(approval.getByText('echo synthetic', { exact: true })).toBeVisible()
+  await expect(approval.locator('details')).not.toHaveAttribute('open')
+  await approval.getByText('Full permission request', { exact: true }).click()
+  await expect(approval.locator('details pre')).toContainText('full-detail-only')
+  await approval.getByRole('button', { name: 'Deny', exact: true }).click()
+  await expect(approval).toHaveCount(0)
+  await expect(page.locator('.footer-meta [role="status"]')).toContainText('Explicitly denied')
+})
+
 test('long tool descriptions stay compact and expand without changing selection', async ({ page }, testInfo) => {
   await page.addInitScript(() => {
     let handler: ((event: { data: unknown }) => void) | undefined

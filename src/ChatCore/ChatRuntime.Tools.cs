@@ -75,7 +75,7 @@ public sealed partial class ChatRuntime
         {
             _toolCatalog = _toolCatalog.Where(tool => tool.Group == "WinDbg")
                 .Concat(metadata.Where(tool => tool.McpServerName is null &&
-                        tool.Name is not ("debugger_command" or "debugger_target" or "skill" or "ask_user" or "agent" or "task"))
+                        tool.Name is not ("debugger_command" or "debugger_target" or "skill" or "agent" or "task"))
                     .Select(tool => new ToolOption(tool.Name, tool.Name, "Built-In", tool.Description, false)))
                 .Concat(metadata.Where(tool => tool.McpServerName is not null && _enabledServers.Contains(tool.McpServerName))
                     .Select(tool => new ToolOption(tool.Name, tool.McpToolName ?? tool.Name, tool.McpServerName!, tool.Description, false)))
@@ -404,8 +404,10 @@ public sealed partial class ChatRuntime
         _session = null;
         if (previous is not null) await previous.DisposeAsync();
         _session = resume
-            ? await _client!.ResumeSessionAsync(_sessionId, Configure(new ResumeSessionOptions { Model = _model, ContinuePendingWork = false }))
-            : await _client!.CreateSessionAsync(Configure(new CreateSessionOptions { SessionId = _sessionId, Model = _model }));
+            ? await _client!.ResumeSessionAsync(_sessionId, Configure(new ResumeSessionOptions { Model = _model, ContinuePendingWork = false,
+                Inference = new() { ReasoningEffort = _reasoningEffort } }))
+            : await _client!.CreateSessionAsync(Configure(new CreateSessionOptions { SessionId = _sessionId, Model = _model,
+                Inference = new() { ReasoningEffort = _reasoningEffort } }));
         var identity = _sessionId;
         _subscription = _session.On<SessionEvent>(message => OnSessionEvent(generation, identity, message));
         await DiscoverSessionToolsAsync();
@@ -419,7 +421,7 @@ public sealed partial class ChatRuntime
         {
             if (!_busy || _status == "Updating tools" || !_toolConfigurationValid || _cancellation is null || _cancellation.IsCancellationRequested || input.SessionId != _sessionId || !_selectedTools.Contains(input.ToolName))
                 return new() { PermissionDecision = "deny" };
-            if (input.ToolName is "debugger_command" or "debugger_target") return new() { PermissionDecision = "allow" };
+            if (input.ToolName is "debugger_command" or "debugger_target" or "ask_user") return new() { PermissionDecision = "allow" };
             token = _cancellation.Token;
         }
         try
@@ -442,13 +444,14 @@ public sealed partial class ChatRuntime
         try
         {
             var approved = await _approvals.RequestAsync("permission", JsonSerializer.Serialize(request, request.GetType()), token,
-                allowAutomatic: request.ManagedApprovalRequired != true);
+                allowAutomatic: request.ManagedApprovalRequired != true, fields: DescribePermission(request));
             if (!approved || token.IsCancellationRequested) return PermissionDecision.Reject();
             return new PermissionDecisionApproveOnce
             {
                 ApprovedInteractively = request.ManagedApprovalRequired == true,
                 DecisionContext = request.ManagedApprovalRequired == true ? new()
                 {
+                    Outcome = PermissionDecisionOutcome.PromptedUser,
                     Source = PermissionDecisionSource.HumanResponse,
                     ResponseCapability = PermissionResponseCapability.Interactive,
                     Surface = PermissionDecisionSurface.Sdk
@@ -456,5 +459,60 @@ public sealed partial class ChatRuntime
             };
         }
         catch (OperationCanceledException) { return PermissionDecision.Reject(); }
+    }
+
+    private static ApprovalField[] DescribePermission(PermissionRequest request)
+    {
+        var fields = new List<ApprovalField> { new("Permission", request.Kind) };
+        void Add(string label, string? value)
+        {
+            if (!string.IsNullOrEmpty(value)) fields.Add(new(label, value));
+        }
+        switch (request)
+        {
+            case PermissionRequestShell shell:
+                Add("Purpose", shell.Intention);
+                Add("Command", shell.FullCommandText);
+                Add("Working directory", shell.ResolvedWorkingDirectory);
+                Add("Warning", shell.Warning);
+                if (shell.RequestSandboxBypass == true) Add("Sandbox bypass", "Requested");
+                if (shell.RequestSandboxPermissive == true) Add("Permissive sandbox", "Requested");
+                if (shell.HasWriteFileRedirection == true) Add("File redirection", "Writes files");
+                Add("Sandbox bypass reason", shell.RequestSandboxBypassReason);
+                break;
+            case PermissionRequestRead read:
+                Add("Purpose", read.Intention);
+                Add("Path", read.Path);
+                Add("Resolved path", read.ResolvedPath);
+                if (read.RequestSandboxBypass == true) Add("Sandbox bypass", "Requested");
+                Add("Sandbox bypass reason", read.RequestSandboxBypassReason);
+                break;
+            case PermissionRequestWrite write:
+                Add("Purpose", write.Intention);
+                Add("Path", write.FileName);
+                Add("Resolved path", write.ResolvedPath);
+                Add("Changes", write.Diff ?? write.NewFileContents);
+                if (write.RequestSandboxBypass == true) Add("Sandbox bypass", "Requested");
+                Add("Sandbox bypass reason", write.RequestSandboxBypassReason);
+                break;
+            case PermissionRequestUrl url:
+                Add("Purpose", url.Intention);
+                Add("URL", url.Url);
+                Add("Redirected from", url.RedirectedFrom);
+                if (url.RequestSandboxBypass == true) Add("Sandbox bypass", "Requested");
+                Add("Sandbox bypass reason", url.RequestSandboxBypassReason);
+                break;
+            case PermissionRequestMcp mcp:
+                Add("Server", mcp.ServerName);
+                Add("Tool", mcp.ToolName);
+                Add("Arguments", JsonSerializer.Serialize(mcp.Args));
+                break;
+            case PermissionRequestCustomTool tool:
+                Add("Tool", tool.ToolName);
+                Add("Description", tool.ToolDescription);
+                Add("Arguments", JsonSerializer.Serialize(tool.Args));
+                break;
+        }
+        return fields.ToArray();
     }
 }

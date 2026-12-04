@@ -33,6 +33,139 @@ public sealed class ApprovalTests
     }
     #pragma warning restore MCPSDK001
 
+    #pragma warning disable MCPSDK001
+    [Fact]
+    public async Task QuestionFormsValidateTypedAnswersAndKeepInvalidResponsesPending()
+    {
+        static System.Text.Json.JsonElement Json(string value) => System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(value);
+        var gate = new QuestionGate();
+        using var cancellation = new CancellationTokenSource();
+        var pending = gate.RequestAsync(new Microsoft.Copilot.ElicitationContext
+        {
+            Message = "Choose investigation settings",
+            RequestedSchema = new()
+            {
+                Type = "object", Required = ["focus", "depth", "frames", "symbols"],
+                Properties = new Dictionary<string, object>
+                {
+                    ["focus"] = Json("""{"type":"string","minLength":1,"maxLength":1}"""),
+                    ["depth"] = Json("""{"oneOf":[{"const":"brief","title":"Brief"},{"const":"full","title":"Detailed"}]}"""),
+                    ["frames"] = Json("""{"type":"integer","minimum":1,"maximum":50,"default":10}"""),
+                    ["symbols"] = Json("""{"type":"boolean","default":false}"""),
+                    ["areas"] = Json("""{"type":"array","minItems":1,"maxItems":2,"items":{"anyOf":[{"const":"stack","title":"Stack"},{"const":"threads","title":"Threads"}]}}""")
+                }
+            }
+        }, cancellation.Token);
+        var question = Assert.Single(gate.Pending);
+        Assert.Equal("Detailed", question.Fields.Single(field => field.Name == "depth").Choices![1].Title);
+        var values = new Dictionary<string, System.Text.Json.JsonElement>
+        {
+            ["focus"] = Json("\"\\ud83d\\udd0d\""), ["depth"] = Json("\"full\""), ["frames"] = Json("5"), ["symbols"] = Json("false")
+        };
+        foreach (var invalid in new[] { "0", "51", "1.5", "\"5\"" })
+        {
+            values["frames"] = Json(invalid);
+            Assert.Throws<ArgumentException>(() => gate.Resolve(question.Id, "accept", values));
+            Assert.Single(gate.Pending);
+        }
+        values["frames"] = Json("5");
+        values["areas"] = Json("""["stack","stack"]""");
+        Assert.Throws<ArgumentException>(() => gate.Resolve(question.Id, "accept", values));
+        values["areas"] = Json("""["unknown"]""");
+        Assert.Throws<ArgumentException>(() => gate.Resolve(question.Id, "accept", values));
+        values.Remove("areas");
+        values["unexpected"] = Json("true");
+        Assert.Throws<ArgumentException>(() => gate.Resolve(question.Id, "accept", values));
+        values.Remove("unexpected");
+        values.Remove("focus");
+        Assert.Throws<ArgumentException>(() => gate.Resolve(question.Id, "accept", values));
+        values["focus"] = Json("\"\\ud83d\\udd0d\"");
+        Assert.True(gate.Resolve(question.Id, "accept", values));
+        var response = await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(Microsoft.Copilot.Rpc.UIElicitationResponseAction.Accept, response.Action);
+        Assert.False(Assert.IsType<System.Text.Json.JsonElement>(response.Content!["symbols"]).GetBoolean());
+        Assert.Equal(Microsoft.Copilot.PermissionDecisionSource.HumanResponse, response.DecisionContext!.Source);
+        Assert.Contains("prompted_user", System.Text.Json.JsonSerializer.Serialize(response.DecisionContext));
+        Assert.Empty(gate.Pending);
+        Assert.False(gate.Resolve(question.Id, "accept", values));
+    }
+
+    [Theory]
+    [InlineData("""{"type":"object"}""")]
+    [InlineData("""{"type":"string","pattern":"^a"}""")]
+    [InlineData("""{"type":"number","minimum":10,"maximum":1}""")]
+    [InlineData("""{"type":"array","items":{"type":"number"}}""")]
+    public async Task QuestionFormsRejectUnsupportedConstraintsInsteadOfWeakeningThem(string schema)
+    {
+        var gate = new QuestionGate();
+        await Assert.ThrowsAsync<NotSupportedException>(() => gate.RequestAsync(new()
+        {
+            Message = "Invalid form",
+            RequestedSchema = new()
+            {
+                Type = "object", Properties = new Dictionary<string, object>
+                { ["field"] = System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(schema) }
+            }
+        }, CancellationToken.None));
+        Assert.Empty(gate.Pending);
+    }
+
+    [Fact]
+    public async Task RuntimeQuestionsRespectSessionGenerationCancellationAndApproveAll()
+    {
+        await using var runtime = new ChatRuntime();
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var config = (Microsoft.Copilot.CreateSessionOptions)typeof(ChatRuntime).GetMethod("Configure", flags)!
+            .MakeGenericMethod(typeof(Microsoft.Copilot.CreateSessionOptions)).Invoke(runtime, [new Microsoft.Copilot.CreateSessionOptions()])!;
+        Assert.Equal(Microsoft.Copilot.AskUserVariant.Elicitation, config.Interaction.AskUserVariant);
+        var context = new Microsoft.Copilot.ElicitationContext
+        {
+            SessionId = runtime.Snapshot.SessionId, Message = "Confirm settings", RequestedSchema = new() { Type = "object", Properties = new Dictionary<string, object>() }
+        };
+        var handler = config.Interaction.OnElicitationRequest!;
+        Assert.Equal(Microsoft.Copilot.Rpc.UIElicitationResponseAction.Cancel, (await handler(context)).Action);
+        var cancellation = new CancellationTokenSource();
+        typeof(ChatRuntime).GetField("_busy", flags)!.SetValue(runtime, true);
+        typeof(ChatRuntime).GetField("_cancellation", flags)!.SetValue(runtime, cancellation);
+        runtime.SetMode(ApprovalMode.ApproveAll);
+        var pending = handler(context);
+        var question = Assert.Single(runtime.Snapshot.Questions!);
+        Assert.False(pending.IsCompleted);
+        Assert.False(runtime.ResolveQuestion("another-session", question.Id, "accept", []));
+        Assert.True(runtime.ResolveQuestion(runtime.Snapshot.SessionId, question.Id, "decline", null));
+        Assert.Equal(Microsoft.Copilot.Rpc.UIElicitationResponseAction.Decline, (await pending).Action);
+        pending = handler(context);
+        await runtime.CancelAsync();
+        var cancelled = await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(Microsoft.Copilot.Rpc.UIElicitationResponseAction.Cancel, cancelled.Action);
+        Assert.Null(cancelled.DecisionContext);
+        Assert.Empty(runtime.Snapshot.Questions!);
+        cancellation.Dispose();
+        typeof(ChatRuntime).GetField("_cancellation", flags)!.SetValue(runtime, new CancellationTokenSource());
+        typeof(ChatRuntime).GetField("_sessionEventGeneration", flags)!.SetValue(runtime, 1L);
+        Assert.Equal(Microsoft.Copilot.Rpc.UIElicitationResponseAction.Cancel, (await handler(context)).Action);
+    }
+
+    [Fact]
+    public async Task UnsupportedUrlQuestionIsVisibleAndCancelledWithoutOpeningBrowser()
+    {
+        await using var runtime = new ChatRuntime();
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var cancellation = new CancellationTokenSource();
+        typeof(ChatRuntime).GetField("_busy", flags)!.SetValue(runtime, true);
+        typeof(ChatRuntime).GetField("_cancellation", flags)!.SetValue(runtime, cancellation);
+        var handler = typeof(ChatRuntime).GetMethod("AskUserAsync", flags)!;
+        var response = await (Task<Microsoft.Copilot.ElicitationResult>)handler.Invoke(runtime, [0L, new Microsoft.Copilot.ElicitationContext
+        {
+            SessionId = runtime.Snapshot.SessionId, Message = "Open browser", Mode = Microsoft.Copilot.ElicitationRequestedMode.Url,
+            Url = "https://example.com/never-opened"
+        }])!;
+        Assert.Equal(Microsoft.Copilot.Rpc.UIElicitationResponseAction.Cancel, response.Action);
+        Assert.Contains("URL-based questions are not supported", runtime.Snapshot.Error);
+        Assert.Empty(runtime.Snapshot.Questions!);
+    }
+    #pragma warning restore MCPSDK001
+
     [Theory]
     [InlineData("unknown")]
     [InlineData("disabled")]
@@ -446,13 +579,13 @@ public sealed class ApprovalTests
         var update = typeof(ChatRuntime).GetMethod("UpdateToolCatalog", flags)!;
         update.Invoke(runtime, [metadata]);
         var catalog = runtime.Snapshot.ToolSettings!.Tools;
-        foreach (var name in new[] { "skill", "ask_user", "agent", "task", "obsolete_tool", "disabled-task", absentShell })
+        foreach (var name in new[] { "skill", "agent", "task", "obsolete_tool", "disabled-task", absentShell })
         {
             Assert.DoesNotContain(catalog, tool => tool.Id == name);
             Assert.DoesNotContain(name, selected);
         }
         Assert.Contains(shell, selected);
-        foreach (var name in new[] { "view", "str_replace_editor", "grep", "glob", "debugger_command", "debugger_target", "example-task" }.Concat(shellTools))
+        foreach (var name in new[] { "ask_user", "view", "str_replace_editor", "grep", "glob", "debugger_command", "debugger_target", "example-task" }.Concat(shellTools))
             Assert.Contains(catalog, tool => tool.Id == name);
         Assert.Equal("Session-specific view", Assert.Single(catalog, tool => tool.Id == "view").Description);
         Assert.Contains("view", selected);
@@ -566,6 +699,9 @@ public sealed class ApprovalTests
         if (managed)
         {
             var request = Assert.Single(runtime.Snapshot.Approvals);
+            Assert.True(request.RequiresIndividualApproval);
+            Assert.Contains(request.Fields!, field => field.Label == "Path" && field.Value == "test.log");
+            Assert.Contains(request.Fields!, field => field.Label == "Purpose" && field.Value == "Read a test log");
             Assert.False(pending.IsCompleted);
             runtime.SetMode(ApprovalMode.AskEveryTime);
             runtime.SetMode(ApprovalMode.ApproveAll);
@@ -582,6 +718,7 @@ public sealed class ApprovalTests
             {
                 Assert.Equal(Microsoft.Copilot.PermissionDecisionSource.HumanResponse, allowed.DecisionContext!.Source);
                 Assert.Equal(Microsoft.Copilot.Rpc.PermissionDecisionSurface.Sdk, allowed.DecisionContext.Surface);
+                Assert.Contains("prompted_user", System.Text.Json.JsonSerializer.Serialize(allowed.DecisionContext));
             }
         }
         else Assert.IsType<Microsoft.Copilot.Rpc.PermissionDecisionReject>(decision);
@@ -689,8 +826,9 @@ public sealed class ApprovalTests
         {
             var store = new SessionStore(directory);
             var id = Guid.NewGuid().ToString("N");
-            store.Save(new(new(id, "Test", DateTimeOffset.UtcNow), "model", [new("message", "reasoning", "SDK event", true)], null, []));
+            store.Save(new(new(id, "Test", DateTimeOffset.UtcNow), "model", [new("message", "reasoning", "SDK event", true)], null, [], ReasoningEffort: "high"));
             Assert.Equal("SDK event", Assert.Single(new SessionStore(directory).Load(id).Messages).Text);
+            Assert.Equal("high", new SessionStore(directory).Load(id).ReasoningEffort);
             Assert.False(store.Load(id).HasConversation);
             var conversation = store.Load(id) with { Messages = [new("user", "user", "Hello", true)] };
             Assert.True(conversation.HasConversation);

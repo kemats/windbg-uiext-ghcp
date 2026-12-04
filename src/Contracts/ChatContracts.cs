@@ -22,7 +22,15 @@ public sealed record TurnInfo(string Id, DateTimeOffset StartedAt, DateTimeOffse
 public sealed record SessionInfo(DateTimeOffset StartedAt, double? NanoAiu, int UnreportedCostCalls,
     double? CurrentTokens, double? TokenLimit, double? SystemTokens, double? ToolDefinitionsTokens,
     double? ConversationTokens, double? MessagesLength);
-public sealed record ApprovalRequest(string Id, string Kind, string Text);
+public sealed record ApprovalField(string Label, string Value);
+public sealed record ApprovalRequest(string Id, string Kind, string Text,
+    ApprovalField[]? Fields = null, bool RequiresIndividualApproval = false);
+public sealed record QuestionChoice(string Value, string Title);
+public sealed record QuestionField(string Name, string Title, string Type, bool Required, string? Description,
+    QuestionChoice[]? Choices = null, System.Text.Json.JsonElement? Default = null,
+    double? Minimum = null, double? Maximum = null, int? MinLength = null, int? MaxLength = null,
+    int? MinItems = null, int? MaxItems = null);
+public sealed record UserQuestion(string Id, string Message, string? Source, QuestionField[] Fields);
 public sealed record SessionEntry(string Id, string Title, DateTimeOffset UpdatedAt);
 public sealed record ToolOption(string Id, string Name, string Group, string? Description, bool Selected);
 public sealed record McpOption(string Name, bool Enabled, string Status, bool CanAuthenticate = false, bool CanReauthenticate = false);
@@ -34,7 +42,8 @@ public sealed record ChatSnapshot(string SessionId, ApprovalMode Mode, bool Busy
     string Status, string? Error, string? Model, TargetInfo Target,
     ChatMessage[] Messages, ApprovalRequest[] Approvals, ModelOption[] Models,
     AccountInfo? Account = null, SessionInfo? Info = null, TurnInfo[]? Turns = null,
-    SessionEntry[]? Sessions = null, string? SessionTitle = null, ToolSettings? ToolSettings = null);
+    SessionEntry[]? Sessions = null, string? SessionTitle = null, ToolSettings? ToolSettings = null,
+    string? ReasoningEffort = null, UserQuestion[]? Questions = null);
 
 public interface IDebuggerAdapter
 {
@@ -50,6 +59,7 @@ public interface IChatRuntime : IAsyncDisposable
     Task InitializeAsync(IDebuggerAdapter debugger);
     Task NewChatAsync(string? model);
     Task SetModelAsync(string model);
+    Task SetReasoningEffortAsync(string effort);
     Task SetToolsAsync(string[] tools, string[] servers);
     Task LoadMcpAsync(string? path);
     Task<string?> AuthenticateMcpAsync(string server, bool forceReauth = false);
@@ -61,4 +71,5 @@ public interface IChatRuntime : IAsyncDisposable
     Task CancelAsync();
     void SetMode(ApprovalMode mode);
     bool ResolveApproval(string sessionId, string approvalId, bool approved);
+    bool ResolveQuestion(string sessionId, string questionId, string action, Dictionary<string, System.Text.Json.JsonElement>? values);
 }

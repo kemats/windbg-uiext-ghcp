@@ -114,7 +114,8 @@ public sealed class ChatPane : Grid
 
     private sealed record BridgeRequest(int Version, string Type, string RequestId, string? SessionId,
         string? Text, string? Model, string? Mode, string? ApprovalId, bool? Approved,
-        ChatAttachment[]? Attachments, string? HistoryId, string[]? Tools, string[]? Servers, string[]? Diagrams);
+        ChatAttachment[]? Attachments, string? HistoryId, string[]? Tools, string[]? Servers, string[]? Diagrams,
+        string? ReasoningEffort, string? QuestionId, string? Action, Dictionary<string, JsonElement>? Values);
 
     private async void OnMessage(object? sender, CoreWebView2WebMessageReceivedEventArgs args)
     {
@@ -219,6 +220,14 @@ public sealed class ChatPane : Grid
                 case "mode":
                     if (!Enum.TryParse<ApprovalMode>(request.Mode, out var mode) || !Enum.IsDefined(mode)) throw new InvalidOperationException("Invalid mode.");
                     runtime.SetMode(mode);
+                    break;
+                case "reasoning":
+                    await runtime.SetReasoningEffortAsync(request.ReasoningEffort ?? "");
+                    Post("modelChanged", new { sessionId = request.SessionId });
+                    break;
+                case "question":
+                    if (!runtime.ResolveQuestion(request.SessionId!, request.QuestionId ?? "", request.Action ?? "", request.Values))
+                        throw new InvalidOperationException("This question is no longer pending.");
                     break;
                 case "approval":
                     var pending = runtime.Snapshot.Approvals.FirstOrDefault(item => item.Id == request.ApprovalId);

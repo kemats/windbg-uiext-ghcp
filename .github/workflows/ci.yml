@@ -80,6 +80,15 @@ jobs:
         run: ./scripts/build.ps1 -Version $env:BUILD_VERSION -Architecture ${{ matrix.architecture }} -NoRestore
       - name: Lint web sources
         run: npm --prefix web run lint
+      - name: Validate packaged in-process runtime and MCP discovery
+        timeout-minutes: 5
+        run: |
+          dotnet restore tests/McpStartupProbe.cs --locked-mode --source https://api.nuget.org/v3/index.json
+          if ($LASTEXITCODE -ne 0) { throw 'MCP probe restore failed.' }
+          foreach ($scenario in @('delayed', 'stable', 'empty', 'denied')) {
+            dotnet run --file tests/McpStartupProbe.cs --configuration Release --no-restore -- $scenario
+            if ($LASTEXITCODE -ne 0) { throw "MCP startup probe failed: $scenario" }
+          }
       - name: Browser tests
         run: npm --prefix web run test:e2e
       - name: Retain browser diagnostics

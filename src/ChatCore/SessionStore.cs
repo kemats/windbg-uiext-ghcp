@@ -3,7 +3,8 @@ using Contracts;
 
 namespace ChatCore;
 
-public sealed record SavedSession(SessionEntry Entry, string? Model, ChatMessage[] Messages, SessionInfo? Info, TurnInfo[] Turns, bool TitleManuallySet = false)
+public sealed record SavedSession(SessionEntry Entry, string? Model, ChatMessage[] Messages, SessionInfo? Info, TurnInfo[] Turns,
+    bool TitleManuallySet = false, string? ReasoningEffort = null)
 {
     [System.Text.Json.Serialization.JsonIgnore]
     public bool HasConversation => Messages.Any(message => message.Role == "user");

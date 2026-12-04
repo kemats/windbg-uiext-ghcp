@@ -7,6 +7,7 @@
 #:property PublishAot=false
 #:property JsonSerializerIsReflectionEnabledByDefault=true
 using ChatCore;
+using Contracts;
 using Microsoft.Copilot;
 using Microsoft.Copilot.Rpc;
 using System.Reflection;
@@ -60,15 +61,27 @@ try
     });
     Set("_client", client);
     await client.StartAsync();
+    long generation = 0;
+    var askUser = typeof(ChatRuntime).GetMethod("AskUserAsync", flags)!;
     var definitions = new Dictionary<string, McpServerConfig>
     { ["local-probe"] = new McpHttpServerConfig { Url = app.Urls.Single() + "/mcp", Tools = ["*"], Timeout = 15000 } };
     var session = await client.CreateSessionAsync(new CreateSessionOptions
     {
+        SessionId = runtime.Snapshot.SessionId,
         Model = "local/probe",
         Inference = new()
         {
             Providers = [new Microsoft.Copilot.NamedProviderConfig { Name = "local", Type = "openai", BaseUrl = "http://127.0.0.1:1", ApiKey = "unused-probe-key" }],
-            Models = [new Microsoft.Copilot.ProviderModelConfig { Provider = "local", Id = "probe", ModelId = "gpt-4o" }]
+            Models = [
+                new Microsoft.Copilot.ProviderModelConfig { Provider = "local", Id = "probe", ModelId = "gpt-4o",
+                    Capabilities = new() { Supports = new() { ReasoningEffort = true } } },
+                new Microsoft.Copilot.ProviderModelConfig { Provider = "local", Id = "text", ModelId = "gpt-4o",
+                    Capabilities = new() { Supports = new() { ReasoningEffort = false } } }]
+        },
+        Interaction = new()
+        {
+            AskUserVariant = AskUserVariant.Elicitation,
+            OnElicitationRequest = context => (Task<ElicitationResult>)askUser.Invoke(runtime, [generation, context])!
         },
         GitHub = new() { Capi = new() { Enabled = false }, FetchManagedSettings = false },
         WorkingDirectory = directory, ConfigDirectory = directory, EnableConfigDiscovery = false,
@@ -85,7 +98,7 @@ try
     Set("_mcpDefinitions", definitions);
     Set("_enabledServers", new HashSet<string>(["local-probe"]));
     Set("_selectedTools", new HashSet<string>(["view"]));
-    var generation = (long)typeof(ChatRuntime).GetMethod("ResetMcpSessionState", flags)!.Invoke(runtime, null)!;
+    generation = (long)typeof(ChatRuntime).GetMethod("ResetMcpSessionState", flags)!.Invoke(runtime, null)!;
     var onEvent = typeof(ChatRuntime).GetMethod("OnSessionEvent", flags)!;
     var identity = runtime.Snapshot.SessionId;
     Set("_subscription", session.On<SessionEvent>(message => onEvent.Invoke(runtime, [generation, identity, message])));
@@ -119,6 +132,53 @@ try
     }
 
     finally { lifecycle.Release(); }
+    if (scenario == "stable")
+    {
+        Set("_models", new ModelOption[] {
+            new("local/probe", "Reasoning probe", ReasoningEfforts: ["low", "high"], DefaultReasoningEffort: "low"),
+            new("local/text", "Text probe") });
+        Set("_model", "local/probe");
+        await runtime.SetReasoningEffortAsync("high");
+        if ((await session.Rpc.Model.GetCurrentAsync()).ReasoningEffort != "high" || runtime.Snapshot.ReasoningEffort != "high")
+            throw new InvalidOperationException("Reasoning effort was not applied to the native session.");
+        await runtime.SetModelAsync("local/text");
+        if (runtime.Snapshot.ReasoningEffort is not null || (await session.Rpc.Model.GetCurrentAsync()).ReasoningEffort is not null)
+            throw new InvalidOperationException("The text-only model retained a reasoning selection.");
+        await runtime.SetModelAsync("local/probe");
+        if ((await session.Rpc.Model.GetCurrentAsync()).ReasoningEffort != "low" || runtime.Snapshot.ReasoningEffort != "low")
+            throw new InvalidOperationException("Changing models did not restore the reasoning default.");
+        Set("_busy", true);
+        Set("_cancellation", new CancellationTokenSource());
+        runtime.SetMode(ApprovalMode.ApproveAll);
+        var presented = new TaskCompletionSource<UserQuestion>(TaskCreationOptions.RunContinuationsAsynchronously);
+        void OnQuestion(ChatSnapshot snapshot)
+        {
+            if (snapshot.Questions?.FirstOrDefault() is { } question) presented.TrySetResult(question);
+        }
+        runtime.Changed += OnQuestion;
+        try
+        {
+            var response = session.Ui.ElicitAsync(new ElicitationParams
+            {
+                Message = "Synthetic native form",
+                RequestedSchema = new()
+                {
+                    Type = "object", Required = ["confirm"],
+                    Properties = new Dictionary<string, object> { ["confirm"] = new { type = "boolean", @default = false } }
+                }
+            });
+            var question = await presented.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            if (response.IsCompleted || !runtime.ResolveQuestion(identity, question.Id, "accept",
+                new() { ["confirm"] = JsonSerializer.SerializeToElement(false) }))
+                throw new InvalidOperationException("The native form was automatically answered or could not be resolved.");
+            var result = await response.WaitAsync(TimeSpan.FromSeconds(15));
+            if (result.Action != UIElicitationResponseAction.Accept || result.Content is null ||
+                JsonSerializer.SerializeToElement(result.Content).GetProperty("confirm").GetBoolean())
+                throw new InvalidOperationException("The native form did not preserve the typed false answer: " + JsonSerializer.Serialize(result));
+            Console.WriteLine("PASS: native reasoning update/model reset and explicit typed elicitation in Approve all; no model requests.");
+        }
+        finally { runtime.Changed -= OnQuestion; Set("_busy", false); }
+    }
 }
 finally
 {

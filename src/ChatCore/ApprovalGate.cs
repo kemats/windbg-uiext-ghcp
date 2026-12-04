@@ -9,10 +9,11 @@ public sealed class ApprovalGate
     public event Action? Changed;
     public ApprovalRequest[] Pending { get { lock (_sync) return _pending.Values.Select(item => item.Request).ToArray(); } }
 
-    public async Task<bool> RequestAsync(string kind, string text, CancellationToken cancellationToken, bool allowAutomatic = true)
+    public async Task<bool> RequestAsync(string kind, string text, CancellationToken cancellationToken, bool allowAutomatic = true,
+        ApprovalField[]? fields = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var request = new ApprovalRequest(Guid.NewGuid().ToString("N"), kind, text);
+        var request = new ApprovalRequest(Guid.NewGuid().ToString("N"), kind, text, fields, !allowAutomatic);
         var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (_sync) _pending.Add(request.Id, (request, completion, allowAutomatic));
         using var registration = cancellationToken.Register(() => Resolve(request.Id, false));

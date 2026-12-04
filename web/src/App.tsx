@@ -8,6 +8,7 @@ import { useSpeech } from './useSpeech'
 import { credits, number, percent, time } from './metadata'
 import { ModelPicker } from './ModelPicker'
 import { ToolPicker } from './ToolPicker'
+import { QuestionForm } from './QuestionForm'
 import { Activity, Banner, ImagePreview, SessionHistory, SessionName } from './ChatExtras'
 import { fileAccept, fileSize, readAttachments } from './attachments'
 import type { DraftAttachment } from './attachments'
@@ -107,7 +108,7 @@ export default function App() {
   }, [voiceMenu])
   useEffect(() => {
     if (nearBottom.current && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight
-  }, [state.messages, state.approvals])
+  }, [state.messages, state.approvals, state.questions])
   function request(type: string, fields = {}) { send(type, { sessionId: state.sessionId, ...fields }) }
   function resize(height: number) {
     const value = Math.max(76, Math.min(360, height))
@@ -254,12 +255,18 @@ export default function App() {
       </article>})}
       {state.approvals.map(approval => <section className="approval" key={approval.id} aria-label={approval.kind === 'share' ? 'Share output approval' : approval.kind === 'execute' ? 'Execute command approval' : 'Tool permission approval'}>
         <div className="approval-heading"><ShieldCheck size={17} /><h2>{approval.kind === 'share' ? 'Share output with Copilot?' : approval.kind === 'execute' ? 'Run debugger command?' : 'Allow tool access and result sharing?'}</h2></div>
-        <pre>{approval.text || '(No output)'}</pre>
+        {approval.requiresIndividualApproval && <p className="individual-approval">Managed policy requires your individual approval, even in Approve all mode.</p>}
+        {approval.fields?.length ? <>
+          <dl className="permission-fields">{approval.fields.map((field, index) => <div key={index}><dt>{field.label}</dt><dd><pre>{field.value}</pre></dd></div>)}</dl>
+          <details className="permission-raw"><summary>Full permission request</summary><pre>{approval.text}</pre></details>
+        </> : <pre>{approval.text || '(No output)'}</pre>}
         <div className="approval-actions">
           <button onClick={() => request('approval', { approvalId: approval.id, approved: false })}><X size={14} />Deny</button>
           <button className="primary" onClick={() => request('approval', { approvalId: approval.id, approved: true })}><Check size={14} />{approval.kind === 'share' ? 'Share output' : approval.kind === 'execute' ? 'Run command' : 'Allow'}</button>
         </div>
       </section>)}
+      {state.questions?.map(question => <QuestionForm key={`${state.sessionId}-${question.id}`} question={question}
+        onRespond={(action, values) => request('question', { questionId: question.id, action, values })} />)}
     </div>
     {voiceMenu && <div ref={voiceMenuElement} className="voice-menu" role="menu" aria-label="Read aloud voice" style={{ left: voiceMenu.x, top: voiceMenu.y }}>
       <button role="menuitemradio" aria-checked={!speech.voiceUri} onClick={() => { speech.selectVoice(null); setVoiceMenu(null) }}>
@@ -305,6 +312,13 @@ export default function App() {
             <ModelPicker models={state.models} selected={state.model} disabled={!state.sessionId || state.busy || sessionPending || modelPending || sending || readingFiles} onSelect={model => {
               setError(null); setModelPending(true); request('model', { model })
             }} />
+            {!!state.models.find(model => model.id === state.model)?.reasoningEfforts?.length && <select className="reasoning-effort" aria-label="Reasoning effort"
+              title="Reasoning effort for this conversation" value={state.reasoningEffort ?? state.models.find(model => model.id === state.model)?.defaultReasoningEffort ?? ''}
+              disabled={!state.sessionId || state.busy || sessionPending || modelPending || sending || readingFiles}
+              onChange={event => { setError(null); setModelPending(true); request('reasoning', { reasoningEffort: event.target.value }) }}>
+              {!state.reasoningEffort && !state.models.find(model => model.id === state.model)?.defaultReasoningEffort && <option value="" disabled>Default effort</option>}
+              {state.models.find(model => model.id === state.model)?.reasoningEfforts?.map(effort => <option key={effort} value={effort}>{effort}</option>)}
+            </select>}
             <ToolPicker settings={state.toolSettings} connected={!!state.sessionId} disabled={state.busy || sessionPending || modelPending || sending || readingFiles}
               onSelect={(tools, servers) => { setError(null); setModelPending(true); request('tools', { tools, servers }) }}
               onLoad={() => { setError(null); setModelPending(true); request('loadMcp') }}

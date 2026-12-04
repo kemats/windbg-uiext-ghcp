@@ -44,6 +44,8 @@ Read aloud never autoplays. It uses voices exposed by WebView2; a voice reported
 
 Changing the model affects the current session's next message while preserving its history, ID, and approval mode. It can reset the prompt cache and increase cost. Model availability, prices, limits, and image support are SDK-reported and account-policy dependent.
 
+For models that advertise reasoning levels, the **Reasoning effort** selector appears next to the model picker. It affects subsequent requests, is saved with the conversation, and is restored when that conversation is reopened. New chats and model changes return to the selected model's default. Model and effort changes are unavailable during a response.
+
 Use the paperclip, drag and drop, or paste files into the composer. Selecting a file does not send it; **Send** submits the message and remaining attachments.
 
 - Supported text: UTF-8 or BOM-marked UTF-16 logs, source, and text files.
@@ -57,7 +59,11 @@ Text is submitted as explicitly labeled untrusted file data. Images use inline b
 
 The wrench in the composer opens the tool picker. Only `debugger_command` and `debugger_target` are selected initially. Additional SDK built-ins and explicitly configured MCP tools are opt-in. Selection is shared across this extension's chats and saved in `%LOCALAPPDATA%\WinDbgCopilotChat\tools.json`.
 
-`debugger_target` reads current target metadata without executing a debugger command and returns it automatically. In **Ask every time** mode, `debugger_command` requires separate execution and output-sharing approvals. Other enabled tools require approval before execution and send approved results directly to Copilot. **Approve all** authorizes these operations until the mode is changed, except SDK requests explicitly marked as requiring individual approval by managed policy.
+`debugger_target` reads current target metadata without executing a debugger command and returns it automatically. In **Ask every time** mode, `debugger_command` requires separate execution and output-sharing approvals. Other enabled tools require approval before execution and send approved results directly to Copilot. **Approve all** authorizes these operations until the mode is changed, except SDK requests explicitly marked as requiring individual approval by managed policy. Permission cards highlight the purpose, command, paths, URL or MCP tool when provided, with the original SDK request available under **Full permission request**. Managed requests carry an individual-approval notice.
+
+Enable the built-in `ask_user` tool in the picker to let Copilot ask structured questions. Enabled MCP tools can also request input. Forms support text, single- and multi-select choices, booleans and numbers, including defaults and supported bounds. **Send answers** shares the values with Copilot or the requesting tool; **Decline** and **Cancel** return distinct responses without answers. **Approve all** never answers questions automatically, and the question itself does not require an additional execution approval. Cancelling the response or leaving the conversation cancels pending forms. Forms are not restored from local UI history; do not enter passwords or secrets.
+
+Forms are limited to 32 fields and 100,000 serialized characters for the request or answer, with at most 32,000 UTF-16 code units per text answer. Nested objects, arbitrary arrays, patterns, format constraints, and URL-based questions are not supported: the extension displays a cancellation reason instead of weakening the schema or opening a URL. An unsupported question may require continuing the conversation with a plain-text answer instead.
 
 Use **Open mcp.json** to edit the active configuration, then **Reload tools**. The extension checks `%LOCALAPPDATA%\WinDbgCopilotChat\mcp.json` first and `%APPDATA%\Code\User\mcp.json` second unless a choice was previously saved. Missing files are created with an empty `servers` object; existing files are never overwritten. Opening a file does not reload it or connect servers.
 

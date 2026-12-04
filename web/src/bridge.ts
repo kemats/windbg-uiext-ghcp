@@ -20,7 +20,18 @@ export interface SessionInfo {
 export interface ToolOption { id: string; name: string; group: string; description: string | null; selected: boolean }
 export interface McpOption { name: string; enabled: boolean; status: string; canAuthenticate?: boolean; canReauthenticate?: boolean }
 export interface ToolSettings { tools: ToolOption[]; servers: McpOption[]; configPath: string | null; error?: string | null }
-export interface Approval { id: string; kind: 'execute' | 'share' | 'tool' | 'permission'; text: string }
+export interface Approval {
+  id: string; kind: 'execute' | 'share' | 'tool' | 'permission'; text: string
+  fields?: { label: string; value: string }[] | null; requiresIndividualApproval?: boolean
+}
+export type QuestionValue = string | number | boolean | string[]
+export interface QuestionField {
+  name: string; title: string; type: 'string' | 'number' | 'integer' | 'boolean' | 'array'; required: boolean; description?: string | null
+  choices?: { value: string; title: string }[] | null; default?: QuestionValue | null
+  minimum?: number | null; maximum?: number | null; minLength?: number | null; maxLength?: number | null
+  minItems?: number | null; maxItems?: number | null
+}
+export interface UserQuestion { id: string; message: string; source?: string | null; fields: QuestionField[] }
 export interface Snapshot {
   sessionId: string; mode: Mode; busy: boolean; status: string; error: string | null; model: string | null
   target: { available: boolean }
@@ -29,6 +40,7 @@ export interface Snapshot {
   info?: SessionInfo | null; turns?: TurnInfo[] | null
   sessions?: SessionEntry[] | null; sessionTitle?: string | null
   toolSettings?: ToolSettings | null
+  reasoningEffort?: string | null; questions?: UserQuestion[] | null
 }
 export interface Envelope { version: number; sequence: number; type: string; payload: unknown }
 export interface Request {
@@ -38,6 +50,7 @@ export interface Request {
   historyId?: string
   tools?: string[]; servers?: string[]
   diagrams?: string[]
+  reasoningEffort?: string; questionId?: string; action?: 'accept' | 'decline' | 'cancel'; values?: Record<string, QuestionValue>
 }
 interface WebView {
   postMessage(request: Request): void
@@ -55,6 +68,7 @@ function demoInfo(): SessionInfo {
     tokenLimit: null, systemTokens: null, toolDefinitionsTokens: null, conversationTokens: null, messagesLength: null }
 }
 const demoElevated = new URLSearchParams(location.search).get('elevated') === '1'
+const demoQuestion = new URLSearchParams(location.search).get('question') === '1'
 let mock: Snapshot = { ...initial, model: 'auto', sessionId: crypto.randomUUID(), status: 'Ready', target: { available: true }, models: [
   { id: 'demo', name: 'Demo model', contextTokens: 8000, maxPromptTokens: 6000, vision: true, reasoningEfforts: ['low', 'medium', 'high'], defaultReasoningEffort: 'medium', prices: { batchSize: 1000, input: 0.1, output: 0.4, cacheRead: 0.01, cacheWrite: 0 } },
   { id: 'demo-text', name: 'Demo text model', contextTokens: 16000, vision: false },
@@ -86,6 +100,7 @@ function emit() {
 function finish(text: string) {
   const id = crypto.randomUUID()
   mock.approvals = []
+  mock.questions = []
   mock.messages.forEach(message => { message.complete = true })
   if (executed) mock.messages.push({ id: crypto.randomUUID(), role: 'tool', title: 'debugger_command', text: 'k\n\nDEMO OUTPUT\nexample!Worker\nexample!main', complete: true })
   const modelName = mock.models.find(model => model.id === mock.model)?.name || 'Demo model'
@@ -115,18 +130,18 @@ function mockRequest(request: Request) {
     case 'connect': remember(); emit(); break
     case 'signIn':
       remember()
-      mock = { ...mock, sessionId: crypto.randomUUID(), sessionTitle: 'New chat', busy: false, status: 'Ready', mode: 'AskEveryTime', messages: [], approvals: [], info: demoInfo(), turns: [], account: { login: 'other-demo-user', host: 'github.com', authenticated: true } }
+      mock = { ...mock, sessionId: crypto.randomUUID(), sessionTitle: 'New chat', busy: false, status: 'Ready', mode: 'AskEveryTime', messages: [], approvals: [], questions: [], reasoningEffort: null, info: demoInfo(), turns: [], account: { login: 'other-demo-user', host: 'github.com', authenticated: true } }
       remember(); emit(); break
     case 'new':
       clearInterval(timer)
       remember()
-      mock = { ...mock, sessionId: crypto.randomUUID(), sessionTitle: 'New chat', model: request.model || null, busy: false, status: 'Ready', mode: 'AskEveryTime', messages: [], approvals: [], info: demoInfo(), turns: [] }
+      mock = { ...mock, sessionId: crypto.randomUUID(), sessionTitle: 'New chat', model: request.model || mock.model, reasoningEffort: mock.models.find(model => model.id === (request.model || mock.model))?.defaultReasoningEffort, busy: false, status: 'Ready', mode: 'AskEveryTime', messages: [], approvals: [], questions: [], info: demoInfo(), turns: [] }
       remember()
       emit(); break
     case 'resume': {
       remember()
       const saved = history.get(request.historyId || '')
-      if (saved) mock = { ...structuredClone(saved), toolSettings: mock.toolSettings, sessions: mock.sessions, busy: false, mode: 'AskEveryTime', approvals: [] }
+      if (saved) mock = { ...structuredClone(saved), toolSettings: mock.toolSettings, sessions: mock.sessions, busy: false, mode: 'AskEveryTime', approvals: [], questions: [] }
       emit(); listeners.forEach(listener => listener({ version: 1, sequence: ++sequence, type: 'sessionChanged', payload: {} })); break
     }
     case 'rename': {
@@ -155,7 +170,15 @@ function mockRequest(request: Request) {
       emit(); listeners.forEach(listener => listener({ version: 1, sequence: ++sequence, type: 'toolsChanged', payload: {} })); break
     case 'model':
       if (mock.busy) return
-      mock.model = request.model || null; emit()
+      mock.model = request.model || null
+      mock.reasoningEffort = mock.models.find(model => model.id === mock.model)?.defaultReasoningEffort
+      emit()
+      listeners.forEach(listener => listener({ version: 1, sequence: ++sequence, type: 'modelChanged', payload: { sessionId: mock.sessionId } }))
+      break
+    case 'reasoning':
+      if (mock.busy || !request.reasoningEffort || !mock.models.find(model => model.id === mock.model)?.reasoningEfforts?.includes(request.reasoningEffort)) return
+      mock.reasoningEffort = request.reasoningEffort
+      remember(); emit()
       listeners.forEach(listener => listener({ version: 1, sequence: ++sequence, type: 'modelChanged', payload: { sessionId: mock.sessionId } }))
       break
     case 'mode':
@@ -165,7 +188,7 @@ function mockRequest(request: Request) {
       } else emit()
       break
     case 'cancel':
-      clearInterval(timer); mock.busy = false; mock.status = 'Cancelled'; mock.approvals = []
+      clearInterval(timer); mock.busy = false; mock.status = 'Cancelled'; mock.approvals = []; mock.questions = []
       mock.messages.forEach(message => { message.complete = true }); emit(); break
     case 'send':
       if (mock.busy) return
@@ -179,9 +202,23 @@ function mockRequest(request: Request) {
         mock.messages.push({ id: crypto.randomUUID(), role: 'reasoning', title: 'Reasoning', text: 'Synthetic reasoning event: inspect the current stack before drawing a conclusion.', complete: false, turnId: id })
       }
       remember()
+      if (demoQuestion) {
+        mock.questions = [{ id: crypto.randomUUID(), message: 'Choose how to investigate this synthetic target.', source: 'Synthetic demo', fields: [
+          { name: 'focus', title: 'Focus', type: 'string', required: true, description: 'What should the assistant investigate?', minLength: 2, maxLength: 80 },
+          { name: 'depth', title: 'Depth', type: 'string', required: true, default: 'short', choices: [{ value: 'short', title: 'Brief' }, { value: 'full', title: 'Detailed' }] },
+          { name: 'frames', title: 'Frame count', type: 'integer', required: true, default: 10, minimum: 1, maximum: 50 },
+          { name: 'symbols', title: 'Include symbols', type: 'boolean', required: true, default: false },
+          { name: 'areas', title: 'Areas', type: 'array', required: false, minItems: 1, maxItems: 2, choices: [{ value: 'stack', title: 'Stack' }, { value: 'threads', title: 'Threads' }] },
+        ] }]
+        emit(); break
+      }
       if (mock.mode === 'ApproveAll') { executed = true; finish('Synthetic demo output. The command and output were automatically approved.'); break }
       mock.approvals = [{ id: crypto.randomUUID(), kind: 'execute', text: 'k' }]
       emit(); break
+    case 'question':
+      if (!mock.questions?.some(question => question.id === request.questionId)) return
+      finish(request.action === 'accept' ? `Synthetic question answers received:\n\n\`\`\`json\n${JSON.stringify(request.values, null, 2)}\n\`\`\`` : `The synthetic question was ${request.action === 'decline' ? 'declined' : 'cancelled'}.`)
+      break
     case 'approval': {
       const pending = mock.approvals.find(item => item.id === request.approvalId)
       if (!pending) return
