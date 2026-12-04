@@ -3,6 +3,8 @@ using Contracts;
 using System.Net;
 using System.Net.Http;
 using System.Runtime.InteropServices;
+using Copilot = Microsoft.Copilot;
+using Rpc = Microsoft.Copilot.Rpc;
 using Xunit;
 
 public sealed class ApprovalTests
@@ -10,6 +12,72 @@ public sealed class ApprovalTests
     private static readonly TargetInfo Target = new(true);
 
     #pragma warning disable MCPSDK001
+    [Theory]
+    [InlineData("managed", "high", "requested", "previous", "managed", "high")]
+    [InlineData("managed", null, "requested", "previous", "managed", "low")]
+    [InlineData(null, "high", "requested", "previous", "requested", "medium")]
+    [InlineData(null, null, null, "previous", "previous", "low")]
+    [InlineData(null, null, null, null, "auto", null)]
+    public async Task NewSessionsPreferManagedModelsAndTheirEffortWithoutChangingExistingSelection(
+        string? managed, string? managedEffort, string? requested, string? previous, string expected, string? expectedEffort)
+    {
+        await using var runtime = new ChatRuntime();
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        typeof(ChatRuntime).GetField("_model", flags)!.SetValue(runtime, previous);
+        typeof(ChatRuntime).GetField("_reasoningEffort", flags)!.SetValue(runtime, "high");
+        typeof(ChatRuntime).GetField("_models", flags)!.SetValue(runtime, new ModelOption[] {
+            new("managed", "Managed", DefaultReasoningEffort: "low"),
+            new("requested", "Requested", DefaultReasoningEffort: "medium"),
+            new("previous", "Previous", DefaultReasoningEffort: "low")
+        });
+        var settings = System.Text.Json.JsonSerializer.Deserialize<Rpc.ManagedSettingsResolveResult>(
+            System.Text.Json.JsonSerializer.Serialize(new {
+                resolved = new { failClosed = false }, diagnostics = Array.Empty<object>(),
+                values = new { model = managed, effortLevel = managedEffort }
+            }))!;
+        var result = Assert.IsType<(string Model, string? ReasoningEffort, string? OrganizationDefaultModelId)>(
+            typeof(ChatRuntime).GetMethod("SelectNewSessionModel", flags)!.Invoke(runtime, [settings, requested]));
+        Assert.Equal(expected, result.Model);
+        Assert.Equal(expectedEffort, result.ReasoningEffort);
+        Assert.Equal(previous, runtime.Snapshot.Model);
+        Assert.Equal("high", runtime.Snapshot.ReasoningEffort);
+    }
+
+    [Theory]
+    [InlineData("server", "managed", "managed")]
+    [InlineData("device", "managed", null)]
+    [InlineData("policyHelper", "managed", null)]
+    [InlineData("unknown", "managed", null)]
+    [InlineData(null, "managed", null)]
+    [InlineData("server", null, null)]
+    public async Task OrganizationDefaultBadgeRequiresServerProvenance(string? source, string? model, string? expected)
+    {
+        await using var runtime = new ChatRuntime();
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var settings = System.Text.Json.JsonSerializer.Deserialize<Rpc.ManagedSettingsResolveResult>(
+            System.Text.Json.JsonSerializer.Serialize(new {
+                resolved = new { failClosed = false }, diagnostics = Array.Empty<object>(),
+                values = new { model }, meta = new { model = new { source, overridable = true } }
+            }))!;
+        var result = Assert.IsType<(string Model, string? ReasoningEffort, string? OrganizationDefaultModelId)>(
+            typeof(ChatRuntime).GetMethod("SelectNewSessionModel", flags)!.Invoke(runtime, [settings, "previous"]));
+        Assert.Equal(expected, result.OrganizationDefaultModelId);
+    }
+
+    [Theory]
+    [InlineData("""{"resolved":{"failClosed":true},"diagnostics":[],"values":{}}""")]
+    [InlineData("""{"resolved":{"failClosed":false},"diagnostics":[{"message":"Policy refresh failed; cached settings retained.","severity":"warning"}],"values":{"model":"managed"}}""")]
+    [InlineData("""{"resolved":{"failClosed":false},"diagnostics":[],"values":{"model":" "}}""")]
+    public async Task UnreliableManagedModelSettingsDoNotSilentlyFallBack(string json)
+    {
+        await using var runtime = new ChatRuntime();
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var settings = System.Text.Json.JsonSerializer.Deserialize<Rpc.ManagedSettingsResolveResult>(json)!;
+        var error = Assert.Throws<System.Reflection.TargetInvocationException>(() =>
+            typeof(ChatRuntime).GetMethod("SelectNewSessionModel", flags)!.Invoke(runtime, [settings, "previous"]));
+        Assert.IsType<InvalidOperationException>(error.InnerException);
+    }
+
     [Theory]
     [InlineData(null, true, false, true)]
     [InlineData("*", true, false, true)]
@@ -127,7 +195,7 @@ public sealed class ApprovalTests
         var cancellation = new CancellationTokenSource();
         typeof(ChatRuntime).GetField("_busy", flags)!.SetValue(runtime, true);
         typeof(ChatRuntime).GetField("_cancellation", flags)!.SetValue(runtime, cancellation);
-        runtime.SetMode(ApprovalMode.ApproveAll);
+        await runtime.SetModeAsync(ApprovalMode.ApproveAll);
         var pending = handler(context);
         var question = Assert.Single(runtime.Snapshot.Questions!);
         Assert.False(pending.IsCompleted);
@@ -643,7 +711,7 @@ public sealed class ApprovalTests
     }
 
     [Fact]
-    public async Task ToolSelectionGatesExecutionApprovalAndCancellation()
+    public async Task ToolSelectionDefersApprovalToSdkAndRejectsInactiveCalls()
     {
         await using var runtime = new ChatRuntime();
         const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
@@ -661,21 +729,15 @@ public sealed class ApprovalTests
         Assert.Equal("deny", (await config.Hooks.Handlers!.OnPreToolUse(input, invoke))!.PermissionDecision);
         var selected = (HashSet<string>)typeof(ChatRuntime).GetField("_selectedTools", flags)!.GetValue(runtime)!;
         selected.Add("view");
-        var pending = config.Hooks.Handlers!.OnPreToolUse(input, invoke);
-        var approval = Assert.Single(runtime.Snapshot.Approvals);
-        Assert.Equal("tool", approval.Kind);
-        runtime.ResolveApproval(runtime.Snapshot.SessionId, approval.Id, false);
-        Assert.Equal("deny", (await pending)!.PermissionDecision);
-        runtime.SetMode(ApprovalMode.ApproveAll);
-        Assert.Equal("allow", (await config.Hooks.Handlers!.OnPreToolUse(input, invoke))!.PermissionDecision);
+        Assert.Null(await config.Hooks.Handlers!.OnPreToolUse(input, invoke));
+        Assert.Empty(runtime.Snapshot.Approvals);
+        await runtime.SetModeAsync(ApprovalMode.ApproveAll);
+        Assert.Null(await config.Hooks.Handlers!.OnPreToolUse(input, invoke));
         selected.Remove("view");
         Assert.Equal("deny", (await config.Hooks.Handlers!.OnPreToolUse(input, invoke))!.PermissionDecision);
         selected.Add("view");
-        runtime.SetMode(ApprovalMode.AskEveryTime);
-        var cancelled = config.Hooks.Handlers!.OnPreToolUse(input, invoke);
-        Assert.Single(runtime.Snapshot.Approvals);
+        await runtime.SetModeAsync(ApprovalMode.AskEveryTime);
         cancellation.Cancel();
-        Assert.Equal("deny", (await cancelled)!.PermissionDecision);
         Assert.Equal("deny", (await config.Hooks.Handlers!.OnPreToolUse(input, invoke))!.PermissionDecision);
     }
 
@@ -691,7 +753,7 @@ public sealed class ApprovalTests
         var cancellation = new CancellationTokenSource();
         typeof(ChatRuntime).GetField("_busy", flags)!.SetValue(runtime, true);
         typeof(ChatRuntime).GetField("_cancellation", flags)!.SetValue(runtime, cancellation);
-        runtime.SetMode(ApprovalMode.ApproveAll);
+        await runtime.SetModeAsync(ApprovalMode.ApproveAll);
         var handler = typeof(ChatRuntime).GetMethod("ApprovePermissionAsync", flags)!;
         var pending = Assert.IsAssignableFrom<Task<Microsoft.Copilot.Rpc.PermissionDecision>>(handler.Invoke(runtime,
             [new Microsoft.Copilot.PermissionRequestRead { Path = "test.log", Intention = "Read a test log", ManagedApprovalRequired = managed },
@@ -703,8 +765,8 @@ public sealed class ApprovalTests
             Assert.Contains(request.Fields!, field => field.Label == "Path" && field.Value == "test.log");
             Assert.Contains(request.Fields!, field => field.Label == "Purpose" && field.Value == "Read a test log");
             Assert.False(pending.IsCompleted);
-            runtime.SetMode(ApprovalMode.AskEveryTime);
-            runtime.SetMode(ApprovalMode.ApproveAll);
+            await runtime.SetModeAsync(ApprovalMode.AskEveryTime);
+            await runtime.SetModeAsync(ApprovalMode.ApproveAll);
             Assert.False(pending.IsCompleted);
             runtime.ResolveApproval(runtime.Snapshot.SessionId, request.Id, approve);
         }
@@ -722,6 +784,120 @@ public sealed class ApprovalTests
             }
         }
         else Assert.IsType<Microsoft.Copilot.Rpc.PermissionDecisionReject>(decision);
+    }
+    [Theory]
+    [InlineData("approve", true)]
+    [InlineData("requireApproval", false)]
+    [InlineData("failed", false)]
+    [InlineData("excluded", false)]
+    [InlineData(null, false)]
+    public async Task AssistedReviewsOnlyAutomaticallyAcceptAnApproval(string? status, bool automatic)
+    {
+        await using var runtime = new ChatRuntime();
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        typeof(ChatRuntime).GetField("_busy", flags)!.SetValue(runtime, true);
+        typeof(ChatRuntime).GetField("_cancellation", flags)!.SetValue(runtime, new CancellationTokenSource());
+        typeof(ChatRuntime).GetField("_mode", flags)!.SetValue(runtime, ApprovalMode.Assisted);
+        Copilot.AssistedApprovalAssessment? assessment = status switch
+        {
+            "approve" or "requireApproval" => new Copilot.AssistedApprovalAssessmentCompleted
+            {
+                Recommendation = automatic ? Copilot.AssistedApprovalCompletedRecommendation.Approve : Copilot.AssistedApprovalCompletedRecommendation.RequireApproval,
+                Rationale = "Synthetic safety review"
+            },
+            null => null,
+            _ => System.Text.Json.JsonSerializer.Deserialize<Copilot.AssistedApprovalAssessment>(
+                $$"""{"status":"{{status}}","reason":"synthetic","message":"Synthetic review failure"}""")
+        };
+        var pending = (Task<Rpc.PermissionDecision>)typeof(ChatRuntime).GetMethod("ApprovePermissionAsync", flags)!.Invoke(runtime,
+            [new Copilot.PermissionRequestRead { Path = "test.log", Intention = "Read a synthetic log" },
+             new Copilot.PermissionInvocation { SessionId = runtime.Snapshot.SessionId, AssistedApprovalAssessment = assessment }])!;
+        if (automatic)
+        {
+            Assert.Empty(runtime.Snapshot.Approvals);
+            var decision = Assert.IsType<Rpc.PermissionDecisionApproveOnce>(await pending);
+            Assert.False(decision.ApprovedInteractively);
+            Assert.Equal(Copilot.PermissionDecisionSource.AssistedApproval, decision.DecisionContext!.Source);
+            Assert.Equal(Rpc.PermissionDecisionOutcome.AutoApproved, decision.DecisionContext.Outcome);
+        }
+        else
+        {
+            var request = Assert.Single(runtime.Snapshot.Approvals);
+            Assert.Contains(request.Fields!, field => field.Label == "Assisted review");
+            Assert.False(pending.IsCompleted);
+            runtime.ResolveApproval(runtime.Snapshot.SessionId, request.Id, false);
+            var decision = Assert.IsType<Rpc.PermissionDecisionReject>(await pending);
+            Assert.Equal(Copilot.PermissionDecisionSource.HumanResponse, decision.DecisionContext!.Source);
+        }
+    }
+
+    [Theory]
+    [InlineData("derived-read", true)]
+    [InlineData("raw-read", false)]
+    [InlineData("custom", false)]
+    [InlineData("mcp", false)]
+    [InlineData("sandbox-bypass", false)]
+    public async Task AssistedApprovalPreservesMandatoryHumanAndSandboxBoundaries(string kind, bool automatic)
+    {
+        await using var runtime = new ChatRuntime();
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        typeof(ChatRuntime).GetField("_busy", flags)!.SetValue(runtime, true);
+        typeof(ChatRuntime).GetField("_cancellation", flags)!.SetValue(runtime, new CancellationTokenSource());
+        typeof(ChatRuntime).GetField("_mode", flags)!.SetValue(runtime, ApprovalMode.Assisted);
+        Copilot.PermissionRequest permission = kind switch
+        {
+            "custom" => new Copilot.PermissionRequestCustomTool { ToolName = "custom", ToolDescription = "Synthetic tool", ManagedApprovalRequired = true },
+            "mcp" => new Copilot.PermissionRequestMcp { ServerName = "server", ToolName = "read", ToolTitle = "Synthetic read", ReadOnly = true, ManagedApprovalRequired = true },
+            _ => new Copilot.PermissionRequestRead { Path = "test.log", Intention = "Read a synthetic log", ManagedApprovalRequired = kind != "sandbox-bypass",
+                RequestSandboxBypass = kind == "sandbox-bypass" }
+        };
+        var pending = (Task<Rpc.PermissionDecision>)typeof(ChatRuntime).GetMethod("ApprovePermissionAsync", flags)!.Invoke(runtime,
+            [permission, new Copilot.PermissionInvocation {
+                SessionId = runtime.Snapshot.SessionId,
+                AssistedApprovalAssessment = new Copilot.AssistedApprovalAssessmentCompleted { Recommendation = Copilot.AssistedApprovalCompletedRecommendation.Approve },
+                PromptRequest = kind == "raw-read" ? null : new Copilot.PermissionPromptRequestRead { Path = "test.log", Intention = "Read a synthetic log", ManagedApprovalRequired = false }
+            }])!;
+        if (automatic) Assert.IsType<Rpc.PermissionDecisionApproveOnce>(await pending);
+        else
+        {
+            var request = Assert.Single(runtime.Snapshot.Approvals);
+            Assert.Equal(kind != "sandbox-bypass", request.RequiresIndividualApproval);
+            runtime.ResolveApproval(runtime.Snapshot.SessionId, request.Id, false);
+            Assert.IsType<Rpc.PermissionDecisionReject>(await pending);
+        }
+    }
+
+    [Fact]
+    public async Task ModeToggleApprovalIsNotLabeledAsAHumanResponse()
+    {
+        await using var runtime = new ChatRuntime();
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        typeof(ChatRuntime).GetField("_busy", flags)!.SetValue(runtime, true);
+        typeof(ChatRuntime).GetField("_cancellation", flags)!.SetValue(runtime, new CancellationTokenSource());
+        var pending = (Task<Rpc.PermissionDecision>)typeof(ChatRuntime).GetMethod("ApprovePermissionAsync", flags)!.Invoke(runtime,
+            [new Copilot.PermissionRequestRead { Path = "test.log", Intention = "Read a synthetic log" }, new Copilot.PermissionInvocation { SessionId = runtime.Snapshot.SessionId }])!;
+        Assert.Single(runtime.Snapshot.Approvals);
+        await runtime.SetModeAsync(ApprovalMode.ApproveAll);
+        var decision = Assert.IsType<Rpc.PermissionDecisionApproveOnce>(await pending);
+        Assert.False(decision.ApprovedInteractively);
+        Assert.Null(decision.DecisionContext);
+    }
+
+    [Fact]
+    public async Task SdkPermissionEventsUpdateModeWithoutApprovingMandatorySharing()
+    {
+        await using var runtime = new ChatRuntime();
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var gate = (ApprovalGate)typeof(ChatRuntime).GetField("_approvals", flags)!.GetValue(runtime)!;
+        var share = gate.RequestAsync("share", "private output", CancellationToken.None, allowAutomatic: false);
+        var onEvent = typeof(ChatRuntime).GetMethod("OnEvent", flags)!;
+        onEvent.Invoke(runtime, [runtime.Snapshot.SessionId, new Copilot.SessionPermissionsChangedEvent { Data = new() { Mode = Copilot.PermissionMode.AllowAll } }]);
+        Assert.Equal(ApprovalMode.ApproveAll, runtime.Snapshot.Mode);
+        Assert.False(share.IsCompleted);
+        onEvent.Invoke(runtime, ["stale", new Copilot.SessionPermissionsChangedEvent { Data = new() { Mode = Copilot.PermissionMode.Manual } }]);
+        Assert.Equal(ApprovalMode.ApproveAll, runtime.Snapshot.Mode);
+        runtime.ResolveApproval(runtime.Snapshot.SessionId, Assert.Single(runtime.Snapshot.Approvals).Id, false);
+        Assert.False(await share);
     }
     #pragma warning restore MCPSDK001
 
@@ -777,7 +953,12 @@ public sealed class ApprovalTests
             if (method.Name == "remove_OnDmlOutput") capture -= (EventHandler<DbgX.Interfaces.Services.TextOutputEventArgs>)arguments![0]!;
             return null;
         });
-        var state = InterfaceProxy.Create<DbgX.Interfaces.Services.IDbgTargetState>((_, _) => running);
+        var state = InterfaceProxy.Create<DbgX.Interfaces.Services.IDbgTargetState>((method, _) => method.Name switch
+        {
+            "get_RunningState" => running,
+            "get_TargetType" => DbgX.Interfaces.Enums.TargetType.LiveUser,
+            _ => throw new InvalidOperationException("Unexpected target property: " + method.Name)
+        });
         var adapter = new WinDbgChatView.DebuggerAdapter(context, console, output, state);
         var target = await adapter.GetTargetAsync(CancellationToken.None);
         using var cancellation = new CancellationTokenSource();
@@ -800,6 +981,34 @@ public sealed class ApprovalTests
             Assert.False((await adapter.GetTargetAsync(CancellationToken.None)).Available);
         }
         finally { finished.TrySetResult(); }
+    }
+
+    [Theory]
+    [InlineData(DbgX.Interfaces.Enums.TargetType.LiveUser, DebuggingMode.Live)]
+    [InlineData(DbgX.Interfaces.Enums.TargetType.LiveKernel, DebuggingMode.Live)]
+    [InlineData(DbgX.Interfaces.Enums.TargetType.DumpUser, DebuggingMode.Dump)]
+    [InlineData(DbgX.Interfaces.Enums.TargetType.DumpKernel, DebuggingMode.Dump)]
+    [InlineData(DbgX.Interfaces.Enums.TargetType.DumpImage, DebuggingMode.Dump)]
+    [InlineData(DbgX.Interfaces.Enums.TargetType.TtdUser, DebuggingMode.Replay)]
+    [InlineData(DbgX.Interfaces.Enums.TargetType.ReptKernel, DebuggingMode.Replay)]
+    [InlineData(DbgX.Interfaces.Enums.TargetType.NoTarget, DebuggingMode.Unknown)]
+    public async Task DebuggerRiskContextTracksTargetKindAndRejectsChangedSnapshots(DbgX.Interfaces.Enums.TargetType type, DebuggingMode expected)
+    {
+        var context = InterfaceProxy.Create<DbgX.Interfaces.Services.IDbgEngineSynchronizationContextSource>((_, _) => new SynchronizationContext());
+        var state = InterfaceProxy.Create<DbgX.Interfaces.Services.IDbgTargetState>((method, _) => method.Name switch
+        {
+            "get_RunningState" => DbgX.Interfaces.Structs.RunningState.Stopped,
+            "get_TargetType" => type,
+            _ => throw new InvalidOperationException("Unexpected target property: " + method.Name)
+        });
+        var console = InterfaceProxy.Create<DbgX.Interfaces.Services.IDbgConsole>((_, _) => throw new InvalidOperationException("Must not execute."));
+        var output = InterfaceProxy.Create<DbgX.Interfaces.Services.IDbgOutputEvents>((_, _) => throw new InvalidOperationException("Must not capture output."));
+        var adapter = new WinDbgChatView.DebuggerAdapter(context, console, output, state);
+        var target = await adapter.GetTargetAsync(CancellationToken.None);
+        Assert.Equal(expected, target.Mode);
+        type = type == DbgX.Interfaces.Enums.TargetType.LiveUser ? DbgX.Interfaces.Enums.TargetType.DumpUser : DbgX.Interfaces.Enums.TargetType.LiveUser;
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => adapter.ExecuteAsync("k", target, CancellationToken.None));
+        Assert.Contains("target changed", error.Message);
     }
 
     [Fact]
@@ -942,8 +1151,11 @@ public sealed class ApprovalTests
         Assert.Contains("No stopped target", runtime.Snapshot.Error);
     }
 
-    [Fact]
-    public async Task SdkToolInvocationKeepsOutputAndCompletionInOneActivity()
+    #pragma warning disable MCPSDK001
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SdkToolInvocationKeepsOutputAndCompletionInOneActivity(bool switchModes)
     {
         await using var runtime = new ChatRuntime();
         const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
@@ -965,10 +1177,18 @@ public sealed class ApprovalTests
             ["command"] = "k",
             Context = new Dictionary<object, object?> { [typeof(Microsoft.Copilot.ToolInvocation)] = invocation }
         };
+        Assert.Null(await config.Hooks.Handlers!.OnPreToolUse!(new Copilot.PreToolUseHookInput
+        {
+            SessionId = identity, ToolCallId = "command-call", ToolName = "debugger_command",
+            ToolArgs = System.Text.Json.JsonSerializer.SerializeToElement(new { command = "k" })
+        }, new Copilot.HookInvocation()));
+        Assert.Empty(runtime.Snapshot.Approvals);
+        if (switchModes)
+        {
+            Emit(new Copilot.SessionPermissionsChangedEvent { Data = new() { Mode = Copilot.PermissionMode.Assisted } });
+            Emit(new Copilot.SessionPermissionsChangedEvent { Data = new() { Mode = Copilot.PermissionMode.AllowAll } });
+        }
         var pending = tool.InvokeAsync(arguments).AsTask();
-        var execute = Assert.Single(runtime.Snapshot.Approvals);
-        Assert.Equal("execute", execute.Kind);
-        runtime.ResolveApproval(identity, execute.Id, true);
         var deadline = DateTime.UtcNow.AddSeconds(5);
         while (!runtime.Snapshot.Approvals.Any(item => item.Kind == "share") && DateTime.UtcNow < deadline)
             await Task.Yield();
@@ -978,6 +1198,7 @@ public sealed class ApprovalTests
         Assert.False(activity.Complete);
         Assert.Equal("Awaiting output approval", activity.ActivityStatus);
         var approval = Assert.Single(runtime.Snapshot.Approvals);
+        Assert.Equal(switchModes, approval.RequiresIndividualApproval);
         runtime.ResolveApproval(identity, approval.Id, false);
         Assert.Equal("User withheld debugger output.", Assert.IsType<System.Text.Json.JsonElement>(await pending).GetString());
         Emit(new Microsoft.Copilot.ToolExecutionCompleteEvent { Data = new() { ToolCallId = "command-call", Success = true, Result = new() { Content = "User withheld debugger output." } } });
@@ -988,6 +1209,7 @@ public sealed class ApprovalTests
         Assert.True(activity.Complete);
         Assert.Equal("Completed", activity.ActivityStatus);
     }
+    #pragma warning restore MCPSDK001
 
     [Fact]
     public async Task SdkActivityEventsPreserveIdentityAndReplaceReasoningDeltas()
@@ -1321,16 +1543,34 @@ public sealed class ApprovalTests
         }
     }
 
+    #pragma warning disable MCPSDK001
     [Fact]
     public async Task DeniedToolNeverTouchesDebugger()
     {
+        await using var runtime = new ChatRuntime();
         var debugger = new FakeDebugger();
-        var gate = new ApprovalGate();
-        var call = new DebuggerTool(debugger, gate).ExecuteAsync("k", Target, ApprovalMode.AskEveryTime, CancellationToken.None);
-        gate.Resolve(Assert.Single(gate.Pending).Id, false);
-        Assert.Equal("Command execution denied.", await call);
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        typeof(ChatRuntime).GetField("_debugger", flags)!.SetValue(runtime, debugger);
+        typeof(ChatRuntime).GetField("_busy", flags)!.SetValue(runtime, true);
+        typeof(ChatRuntime).GetField("_cancellation", flags)!.SetValue(runtime, new CancellationTokenSource());
+        var config = (Copilot.CreateSessionOptions)typeof(ChatRuntime).GetMethod("Configure", flags)!
+            .MakeGenericMethod(typeof(Copilot.CreateSessionOptions)).Invoke(runtime, [new Copilot.CreateSessionOptions()])!;
+        Assert.Null(await config.Hooks.Handlers!.OnPreToolUse!(new Copilot.PreToolUseHookInput {
+            SessionId = runtime.Snapshot.SessionId, ToolCallId = "denied", ToolName = "debugger_command",
+            ToolArgs = System.Text.Json.JsonSerializer.SerializeToElement(new { command = "k" })
+        }, new Copilot.HookInvocation()));
+        Assert.Empty(runtime.Snapshot.Approvals);
+        var pending = config.Permissions.OnRequest!(new Copilot.PermissionRequestCustomTool {
+            ToolName = "debugger_command", ToolDescription = "Synthetic command", ToolCallId = "denied",
+            Args = System.Text.Json.JsonSerializer.SerializeToElement(new { command = "k" })
+        }, new Copilot.PermissionInvocation { SessionId = runtime.Snapshot.SessionId });
+        var approval = Assert.Single(runtime.Snapshot.Approvals);
+        Assert.Equal("permission", approval.Kind);
+        runtime.ResolveApproval(runtime.Snapshot.SessionId, approval.Id, false);
+        Assert.IsType<Rpc.PermissionDecisionReject>(await pending);
         Assert.Equal(0, debugger.Executions);
     }
+    #pragma warning restore MCPSDK001
 
     [Fact]
     public async Task AutoExecutionAlsoApprovesOutputConsent()
@@ -1356,6 +1596,43 @@ public sealed class ApprovalTests
         Assert.DoesNotContain("sensitive-output", await call);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AssistedOutputSharingRemainsExplicitAfterSwitchingToApproveAll(bool approved)
+    {
+        var mode = ApprovalMode.Assisted;
+        var debugger = new FakeDebugger();
+        var gate = new ApprovalGate();
+        var call = new DebuggerTool(debugger, gate, getMode: () => mode)
+            .ExecuteAsync("k", Target, mode, CancellationToken.None);
+        var share = Assert.Single(gate.Pending);
+        Assert.Equal(1, debugger.Executions);
+        Assert.Equal("share", share.Kind);
+        Assert.True(share.RequiresIndividualApproval);
+        mode = ApprovalMode.ApproveAll;
+        gate.ApproveAutomatic();
+        Assert.False(call.IsCompleted);
+        gate.Resolve(share.Id, approved);
+        Assert.Equal(approved ? "sensitive-output" : "User withheld debugger output.", await call);
+    }
+
+    [Theory]
+    [InlineData(ApprovalMode.AskEveryTime)]
+    [InlineData(ApprovalMode.Assisted)]
+    [InlineData(ApprovalMode.ApproveAll)]
+    public async Task SdkApprovedExecutionRejectsAChangedTargetBeforeRunningTheCommand(ApprovalMode mode)
+    {
+        var reviewed = new TargetInfo(true, DebuggingMode.Dump, "DumpUser", "Stopped");
+        var debugger = new FakeDebugger { Current = new(true, DebuggingMode.Live, "LiveUser", "Stopped") };
+        var gate = new ApprovalGate();
+        var result = await new DebuggerTool(debugger, gate)
+            .ExecuteAsync("k", reviewed, mode, CancellationToken.None);
+        Assert.Contains("target state changed", result);
+        Assert.Equal(0, debugger.Executions);
+        Assert.Empty(gate.Pending);
+    }
+
     [Fact]
     public async Task TargetInformationNeedsNoConsent()
     {
@@ -1370,13 +1647,11 @@ public sealed class ApprovalTests
     }
 
     [Fact]
-    public async Task MissingTargetWhileAwaitingExecutionApprovalPreventsExecution()
+    public async Task MissingTargetAfterSdkApprovalPreventsExecution()
     {
-        var debugger = new FakeDebugger();
+        var debugger = new FakeDebugger { Current = new(false) };
         var gate = new ApprovalGate();
         var call = new DebuggerTool(debugger, gate).ExecuteAsync("k", Target, ApprovalMode.AskEveryTime, CancellationToken.None);
-        debugger.Current = new(false);
-        gate.Resolve(Assert.Single(gate.Pending).Id, true);
         Assert.Contains("No stopped debug target", await call);
         Assert.Equal(0, debugger.Executions);
     }

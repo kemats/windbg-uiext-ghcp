@@ -3,8 +3,9 @@ import { Check, ChevronDown, Search, X } from 'lucide-react'
 import type { ModelOption } from './bridge'
 import { number, pricePerMillion } from './metadata'
 
-export function ModelPicker({ models, selected, disabled, onSelect }: {
-  models: ModelOption[]; selected: string | null; disabled: boolean; onSelect: (model: string) => void
+export function ModelPicker({ models, selected, organizationDefaultModelId, disabled, onSelect }: {
+  models: ModelOption[]; selected: string | null; organizationDefaultModelId?: string | null
+  disabled: boolean; onSelect: (model: string) => void
 }) {
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState('')
@@ -60,9 +61,13 @@ export function ModelPicker({ models, selected, disabled, onSelect }: {
       <div className="model-browser">
         <div className="model-options" id="model-options" role="listbox" aria-label="Available models">
           {filtered.map(model => <button type="button" role="option" id={`model-option-${models.indexOf(model)}`} key={model.id} tabIndex={-1}
+            aria-label={model.name} aria-describedby={model.id === organizationDefaultModelId ? 'model-organization-default' : undefined}
             aria-selected={model.id === selected} aria-disabled={model.policy === 'disabled'} className={model.id === detail?.id ? 'highlighted' : ''}
             onMouseEnter={() => setHighlighted(model.id)} onFocus={() => setHighlighted(model.id)} onClick={() => choose(model)}>
-            <Check size={13} style={{ visibility: model.id === selected ? 'visible' : 'hidden' }} /><span>{model.name}</span>
+            <Check size={13} style={{ visibility: model.id === selected ? 'visible' : 'hidden' }} /><span className="model-option-label">{model.name}
+              {model.id === organizationDefaultModelId && <span className="model-org-default" id="model-organization-default"
+                title={`Your organization sets ${model.name} as the default for new chats.`}>Org default</span>}
+            </span>
           </button>)}
           {!filtered.length && <p className="model-empty">No matching models</p>}
         </div>

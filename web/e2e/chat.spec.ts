@@ -1,4 +1,112 @@
 import { expect, test } from '@playwright/test'
+import type { Page } from '@playwright/test'
+
+async function selectPermissions(page: Page, name: 'Manual permissions' | 'Assisted permissions' | 'Allow all') {
+  await page.getByRole('button', { name: 'Permissions', exact: true }).click()
+  await page.getByRole('menuitemradio', { name, exact: true }).click()
+}
+
+test('Permissions menu supports keyboard navigation dismissal and narrow layouts', async ({ page }, testInfo) => {
+  await page.goto('/')
+  const trigger = page.getByRole('button', { name: 'Permissions', exact: true })
+  const menu = page.getByRole('menu', { name: 'Permissions', exact: true })
+  const manual = menu.getByRole('menuitemradio', { name: 'Manual permissions', exact: true })
+  const assisted = menu.getByRole('menuitemradio', { name: 'Assisted permissions', exact: true })
+  const allowAll = menu.getByRole('menuitemradio', { name: 'Allow all', exact: true })
+  const draft = page.getByRole('textbox', { name: 'Message', exact: true })
+  await draft.fill('Keep this draft')
+  await trigger.focus()
+  await trigger.press('ArrowDown')
+  await expect(manual).toBeFocused()
+  await expect(manual).toHaveAttribute('aria-checked', 'true')
+  await manual.press('End')
+  await expect(allowAll).toBeFocused()
+  await expect(manual).toHaveAttribute('aria-checked', 'true')
+  await allowAll.press('Home')
+  await manual.press('ArrowDown')
+  await expect(assisted).toBeFocused()
+  await expect(menu.getByText('Recommended', { exact: true })).toBeVisible()
+  const bounds = (await menu.boundingBox())!
+  expect(bounds.x).toBeGreaterThanOrEqual(0)
+  expect(bounds.y).toBeGreaterThanOrEqual(0)
+  expect(bounds.x + bounds.width).toBeLessThanOrEqual(testInfo.project.use.viewport!.width)
+  expect(bounds.y + bounds.height).toBeLessThanOrEqual((await trigger.boundingBox())!.y)
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+  await page.screenshot({ path: testInfo.outputPath('permissions-menu.png') })
+  await assisted.press('Escape')
+  await expect(menu).toHaveCount(0)
+  await expect(trigger).toBeFocused()
+  await trigger.click()
+  await draft.click({ position: { x: (await draft.boundingBox())!.width - 8, y: 8 } })
+  await expect(menu).toHaveCount(0)
+  await expect(draft).toBeFocused()
+  await trigger.focus()
+  await trigger.press('ArrowDown')
+  await manual.press('Tab')
+  await expect(menu).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Session info', exact: true })).toBeFocused()
+  await trigger.press('ArrowUp')
+  await expect(allowAll).toBeFocused()
+  await allowAll.press('Enter')
+  await expect(trigger).toHaveText('Allow all')
+  await expect(trigger).toBeEnabled()
+  await expect(menu).toHaveCount(0)
+  await expect(draft).toHaveValue('Keep this draft')
+  await expect(page.locator('.message')).toHaveCount(0)
+})
+
+test('Permissions menu waits for SDK confirmation and recovers from policy rejection', async ({ page }) => {
+  await page.addInitScript(() => {
+    let handler: ((event: { data: unknown }) => void) | undefined
+    let sequence = 0
+    Object.assign(window, { rejectMode: () => handler?.({ data: {
+      version: 1, sequence: ++sequence, type: 'error', payload: { message: 'Managed policy rejected this permission mode.' },
+    } }), chrome: { webview: {
+      addEventListener: (_type: string, callback: typeof handler) => { handler = callback }, removeEventListener: () => {},
+      postMessage: (request: { type: string }) => {
+        if (request.type === 'mode') return
+        handler?.({ data: { version: 1, sequence: ++sequence, type: 'snapshot', payload: {
+          sessionId: 'mode-rejection', mode: 'AskEveryTime', busy: false, status: 'Ready',
+          error: null, model: null, target: { available: true }, messages: [], models: [], approvals: [],
+        } } })
+      },
+    } } })
+  })
+  await page.goto('/')
+  const trigger = page.getByRole('button', { name: 'Permissions', exact: true })
+  await selectPermissions(page, 'Assisted permissions')
+  await expect(trigger).toBeDisabled()
+  await expect(trigger).toHaveText('Manual permissions')
+  await expect(page.getByRole('menu', { name: 'Permissions', exact: true })).toHaveCount(0)
+  await page.evaluate('window.rejectMode()')
+  await expect(page.getByRole('alert')).toContainText('Managed policy rejected')
+  await expect(trigger).toBeEnabled()
+  await expect(trigger).toHaveText('Manual permissions')
+})
+
+test('Assisted keeps debugger output sharing explicit across mode changes', async ({ page }) => {
+  await page.goto('/')
+  const assisted = page.getByRole('button', { name: 'Permissions', exact: true })
+  await selectPermissions(page, 'Assisted permissions')
+  await expect(assisted).toBeEnabled()
+  await expect(assisted).toHaveText('Assisted permissions')
+  await expect(page.getByRole('status').filter({ hasText: 'Assisted permissions:' })).toContainText('additional AI credits')
+  await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Inspect the synthetic stack')
+  await page.getByRole('button', { name: 'Send message', exact: true }).click()
+  await expect(page.getByRole('button', { name: 'Run command', exact: true })).toHaveCount(0)
+  const share = page.getByRole('region', { name: 'Share output approval' })
+  await expect(share).toContainText('including after a mode change')
+  await expect(share).not.toContainText('Managed policy')
+  await selectPermissions(page, 'Allow all')
+  await expect(share).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Cancel response', exact: true })).toBeVisible()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+  await share.getByRole('button', { name: 'Deny', exact: true }).click()
+  await expect(share).toHaveCount(0)
+  await expect(page.locator('.message.assistant')).toContainText('not shared')
+  await page.getByRole('button', { name: 'New chat', exact: true }).click()
+  await expect(page.getByRole('button', { name: 'Permissions', exact: true })).toHaveText('Manual permissions')
+})
 
 test('reasoning effort is session scoped and resets for new chats and model changes', async ({ page }) => {
   await page.goto('/')
@@ -29,7 +137,7 @@ test('reasoning effort is session scoped and resets for new chats and model chan
 
 test('question forms send typed answers explicitly even in Approve all', async ({ page }, testInfo) => {
   await page.goto('/?question=1')
-  await page.getByRole('button', { name: 'Approve all', exact: true }).click()
+  await selectPermissions(page, 'Allow all')
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Ask me about the investigation')
   await page.getByRole('button', { name: 'Send message', exact: true }).click()
   const form = page.getByRole('region', { name: 'Question from Copilot' })
@@ -172,7 +280,7 @@ test('tool picker searches selects groups connects MCP and keeps choices across 
   expect(bounds.y + bounds.height).toBeLessThanOrEqual(composer.y)
   await page.screenshot({ path: testInfo.outputPath('tool-picker.png') })
   await picker.getByRole('button', { name: 'Close tool picker' }).click()
-  await page.getByRole('button', { name: 'Approve all', exact: true }).click()
+  await selectPermissions(page, 'Allow all')
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Remember this conversation')
   await page.getByRole('button', { name: 'Send message', exact: true }).click()
   await expect(page.getByRole('button', { name: 'Copy response' })).toBeVisible()
@@ -412,7 +520,7 @@ test('current session title can be renamed and new chat starts empty', async ({ 
   }
   await expect(heading.getByRole('heading')).toHaveText('New chat')
   await assertHeaderLayout()
-  await page.getByRole('button', { name: 'Approve all', exact: true }).click()
+  await selectPermissions(page, 'Allow all')
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Investigate the current heap')
   await page.getByRole('button', { name: 'Send message', exact: true }).click()
   await expect(page.getByRole('button', { name: 'Copy response' })).toBeVisible()
@@ -440,14 +548,14 @@ test('account switch starts a fresh Ask session and keeps the selected model', a
   await expect(page.getByRole('button', { name: 'Model', exact: true })).toHaveText('Auto')
   await page.getByRole('button', { name: 'Model', exact: true }).click()
   await page.getByRole('option', { name: 'Demo text model', exact: true }).click()
-  await page.getByRole('button', { name: 'Approve all', exact: true }).click()
+  await selectPermissions(page, 'Allow all')
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Draft for previous account')
   await page.getByLabel('GitHub account').click()
   await page.screenshot({ path: testInfo.outputPath('account-menu.png') })
   await page.getByRole('button', { name: 'Switch account', exact: true }).click()
   await expect(page.getByLabel('GitHub account')).toHaveText('@other-demo-user')
   await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue('')
-  await expect(page.getByRole('button', { name: 'Ask every time', exact: true })).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.getByRole('button', { name: 'Permissions', exact: true })).toHaveText('Manual permissions')
   await expect(page.getByRole('button', { name: 'Model', exact: true })).toHaveText('Demo text model')
   await expect(page.locator('.message')).toHaveCount(0)
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
@@ -465,11 +573,11 @@ test('elevated host warning can be dismissed for the app lifetime', async ({ pag
 
 test('history rename resume delete and automatic approvals', async ({ page }, testInfo) => {
   await page.goto('/')
-  await page.getByRole('button', { name: 'Approve all', exact: true }).click()
+  await selectPermissions(page, 'Allow all')
   await expect(page.locator('.warning')).toContainText('result sharing are automatically approved')
   await page.locator('.warning').getByRole('button', { name: 'Dismiss notification' }).click()
   await expect(page.locator('.warning')).toHaveCount(0)
-  await expect(page.getByRole('button', { name: 'Approve all', exact: true })).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.getByRole('button', { name: 'Permissions', exact: true })).toHaveText('Allow all')
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Saved investigation')
   await page.getByRole('button', { name: 'Send message', exact: true }).click()
   await expect(page.locator('.approval')).toHaveCount(0)
@@ -485,7 +593,7 @@ test('history rename resume delete and automatic approvals', async ({ page }, te
   await history.locator('.history-select').filter({ hasText: 'Renamed investigation' }).click()
   await expect(history).toHaveCount(0)
   await expect(page.locator('.message.user')).toContainText('Saved investigation')
-  await expect(page.getByRole('button', { name: 'Ask every time', exact: true })).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.getByRole('button', { name: 'Permissions', exact: true })).toHaveText('Manual permissions')
   await page.getByRole('button', { name: 'New chat', exact: true }).click()
   await page.getByRole('button', { name: 'Session history', exact: true }).click()
   await history.getByRole('button', { name: 'Delete Renamed investigation', exact: true }).click()
@@ -623,6 +731,64 @@ test('Mermaid renders math and sequence diagrams while sanitizing SVG and preser
   expect(errors).toEqual([])
 })
 
+test('model menu marks the organization default independently of selection and clears removed defaults', async ({ page }, testInfo) => {
+  await page.addInitScript(() => {
+    let handler: ((event: { data: unknown }) => void) | undefined
+    let sequence = 0
+    const snapshot = {
+      sessionId: 'org-default-test', mode: 'AskEveryTime', busy: false, status: 'Ready', error: null,
+      model: 'personal', organizationDefaultModelId: 'managed' as string | null, target: { available: false },
+      messages: [], approvals: [], models: [
+        { id: 'personal', name: 'Personal choice' }, { id: 'managed', name: 'Organization recommended model with a long name' },
+      ],
+    }
+    const emit = () => handler?.({ data: { version: 1, sequence: ++sequence, type: 'snapshot', payload: structuredClone(snapshot) } })
+    Object.assign(window, {
+      setOrganizationDefault: (model: string | null) => { snapshot.organizationDefaultModelId = model; emit() },
+      chrome: { webview: {
+        addEventListener: (_type: string, callback: typeof handler) => { handler = callback }, removeEventListener: () => {},
+        postMessage: (request: { type: string; model?: string }) => {
+          if (request.type === 'model' && request.model) snapshot.model = request.model
+          emit()
+          if (request.type === 'model') handler?.({ data: { version: 1, sequence: ++sequence, type: 'modelChanged', payload: {} } })
+        },
+      } },
+    })
+  })
+  await page.goto('/')
+  const trigger = page.getByRole('button', { name: 'Model', exact: true })
+  await trigger.click()
+  const managed = page.getByRole('option', { name: 'Organization recommended model with a long name', exact: true })
+  const personal = page.getByRole('option', { name: 'Personal choice', exact: true })
+  const badge = managed.getByText('Org default', { exact: true })
+  await expect(managed).toHaveAttribute('aria-selected', 'false')
+  await expect(personal).toHaveAttribute('aria-selected', 'true')
+  await expect(badge).toBeVisible()
+  await expect(badge).toHaveAttribute('title', 'Your organization sets Organization recommended model with a long name as the default for new chats.')
+  await expect(managed).toHaveAccessibleDescription('Org default')
+  await expect(personal.getByText('Org default', { exact: true })).toHaveCount(0)
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+  const badgeBounds = (await badge.boundingBox())!
+  const optionBounds = (await managed.boundingBox())!
+  expect(badgeBounds.x + badgeBounds.width).toBeLessThanOrEqual(optionBounds.x + optionBounds.width)
+  await page.screenshot({ path: testInfo.outputPath('model-org-default.png') })
+  await managed.click()
+  await expect(trigger).toHaveText('Organization recommended model with a long name')
+  await trigger.click()
+  await expect(managed).toHaveAttribute('aria-selected', 'true')
+  await expect(badge).toBeVisible()
+  await personal.click()
+  await trigger.click()
+  await expect(managed).toHaveAttribute('aria-selected', 'false')
+  await expect(badge).toBeVisible()
+  await page.getByRole('combobox', { name: 'Search models', exact: true }).fill('Personal')
+  await expect(page.getByText('Org default', { exact: true })).toHaveCount(0)
+  await page.getByRole('combobox', { name: 'Search models', exact: true }).fill('')
+  await page.evaluate('window.setOrganizationDefault(null)')
+  await expect(page.getByText('Org default', { exact: true })).toHaveCount(0)
+  await expect(managed).not.toHaveAttribute('aria-describedby')
+})
+
 test('model details and switching preserve the current conversation', async ({ page }, testInfo) => {
   await page.goto('/')
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('First turn')
@@ -632,7 +798,7 @@ test('model details and switching preserve the current conversation', async ({ p
   await page.getByRole('button', { name: 'Session info', exact: true }).click()
   const sessionId = await page.locator('.session-id').innerText()
   await page.keyboard.press('Escape')
-  await page.getByRole('button', { name: 'Approve all', exact: true }).click()
+  await selectPermissions(page, 'Allow all')
   const picker = page.getByRole('button', { name: 'Model', exact: true })
   await picker.click()
   const dialog = page.getByRole('dialog', { name: 'Choose model' })
@@ -660,7 +826,7 @@ test('model details and switching preserve the current conversation', async ({ p
   await page.keyboard.press('Enter')
   await expect(picker).toHaveText('Demo text model')
   await expect(page.locator('.message')).toHaveCount(2)
-  await expect(page.getByRole('button', { name: 'Approve all', exact: true })).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.getByRole('button', { name: 'Permissions', exact: true })).toHaveText('Allow all')
   await page.getByRole('button', { name: 'Session info', exact: true }).click()
   await expect(page.locator('.session-id')).toHaveText(sessionId)
   await page.keyboard.press('Escape')
@@ -777,18 +943,18 @@ test('composer and footer settings do not submit the draft', async ({ page }, te
   const composer = page.locator('form.composer')
   const message = composer.getByRole('textbox', { name: 'Message', exact: true })
   const model = composer.getByRole('button', { name: 'Model', exact: true })
-  const modes = page.locator('footer').getByRole('group', { name: 'Execution approval mode' })
-  await expect(composer.getByRole('group', { name: 'Execution approval mode' })).toHaveCount(0)
+  const modes = page.locator('footer').getByRole('button', { name: 'Permissions', exact: true })
+  await expect(composer.getByRole('button', { name: 'Permissions', exact: true })).toHaveCount(0)
   await message.fill('Keep this draft while changing settings')
   await model.click()
   await page.getByRole('option', { name: 'Demo model', exact: true }).click()
   await expect(model).toHaveText('Demo model')
-  await modes.getByRole('button', { name: 'Approve all', exact: true }).click()
-  await expect(modes.getByRole('button', { name: 'Approve all', exact: true })).toHaveAttribute('aria-pressed', 'true')
+  await selectPermissions(page, 'Allow all')
+  await expect(modes).toHaveText('Allow all')
   await expect(page.locator('.message')).toHaveCount(0)
   await expect(message).toHaveValue('Keep this draft while changing settings')
-  await modes.getByRole('button', { name: 'Ask every time', exact: true }).click()
-  await expect(modes.getByRole('button', { name: 'Ask every time', exact: true })).toHaveAttribute('aria-pressed', 'true')
+  await selectPermissions(page, 'Manual permissions')
+  await expect(modes).toHaveText('Manual permissions')
   await expect(page.locator('.message')).toHaveCount(0)
   const frame = (await composer.boundingBox())!
   const sessionTrigger = (await page.locator('footer').getByRole('button', { name: 'Session info', exact: true }).boundingBox())!
@@ -808,7 +974,7 @@ test('composer and footer settings do not submit the draft', async ({ page }, te
   expect(modeBounds.y).toBeGreaterThanOrEqual(frame.y + frame.height)
   await page.screenshot({ path: testInfo.outputPath('integrated-composer.png') })
   await send.click()
-  await expect(page.getByRole('region', { name: 'Execute command approval' })).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Tool permission approval' })).toBeVisible()
   await expect(page.getByRole('status')).not.toBeEmpty()
   await expect(model).toBeDisabled()
   await composer.getByRole('button', { name: 'Cancel response', exact: true }).click()
@@ -873,9 +1039,9 @@ test('execution, separate output consent, Markdown and Mermaid', async ({ page }
   await page.goto('/')
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Analyze the stack')
   await page.getByRole('button', { name: 'Send message', exact: true }).click()
-  await expect(page.getByRole('region', { name: 'Execute command approval' })).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Run command', exact: true })).toBeVisible()
-  await page.getByRole('button', { name: 'Run command', exact: true }).click()
+  await expect(page.getByRole('region', { name: 'Tool permission approval' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Allow', exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Allow', exact: true }).click()
   await expect(page.getByRole('region', { name: 'Share output approval' })).toBeVisible()
   await page.getByRole('button', { name: 'Share output', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'Stack summary' })).toBeVisible()
@@ -890,7 +1056,7 @@ test('execution, separate output consent, Markdown and Mermaid', async ({ page }
   expect(send!.y + send!.height).toBeLessThanOrEqual(footer!.y + footer!.height)
   expect(errors).toEqual([])
   await page.getByRole('button', { name: 'New chat', exact: true }).click()
-  await expect(page.getByRole('button', { name: 'Ask every time' })).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.getByRole('button', { name: 'Permissions', exact: true })).toHaveText('Manual permissions')
   await expect(page.locator('.message')).toHaveCount(0)
 })
 

@@ -403,6 +403,7 @@ public sealed partial class ChatRuntime
         var previous = _session;
         _session = null;
         if (previous is not null) await previous.DisposeAsync();
+        var expectedMode = SdkMode(_mode);
         _session = resume
             ? await _client!.ResumeSessionAsync(_sessionId, Configure(new ResumeSessionOptions { Model = _model, ContinuePendingWork = false,
                 Inference = new() { ReasoningEffort = _reasoningEffort } }))
@@ -410,6 +411,11 @@ public sealed partial class ChatRuntime
                 Inference = new() { ReasoningEffort = _reasoningEffort } }));
         var identity = _sessionId;
         _subscription = _session.On<SessionEvent>(message => OnSessionEvent(generation, identity, message));
+        var modeResult = _session.PermissionModeResult ?? throw new InvalidOperationException("The SDK did not confirm the permission mode.");
+        lock (_sync) _mode = HostMode(modeResult.Mode);
+        if (!modeResult.Success || modeResult.Mode != expectedMode)
+            throw new InvalidOperationException("The SDK could not restore the permission mode: " + (modeResult.Reason ?? "a different mode was applied"));
+        if (_mode == ApprovalMode.Assisted) await UpdateAssistedContextAsync(_session, CancellationToken.None);
         await DiscoverSessionToolsAsync();
         _logger.LogInformation("Copilot session reconnection completed for MCP generation {Generation}", generation);
     }
@@ -417,20 +423,54 @@ public sealed partial class ChatRuntime
     private async Task<PreToolUseHookOutput?> ApproveToolAsync(PreToolUseHookInput input, HookInvocation invocation)
     {
         CancellationToken token;
+        ApprovalMode mode;
+        CopilotSession? session;
+        long generation;
         lock (_sync)
         {
             if (!_busy || _status == "Updating tools" || !_toolConfigurationValid || _cancellation is null || _cancellation.IsCancellationRequested || input.SessionId != _sessionId || !_selectedTools.Contains(input.ToolName))
                 return new() { PermissionDecision = "deny" };
-            if (input.ToolName is "debugger_command" or "debugger_target" or "ask_user") return new() { PermissionDecision = "allow" };
+            mode = _mode;
+            if (input.ToolName is "debugger_target" or "ask_user" || (mode != ApprovalMode.Assisted && input.ToolName != "debugger_command"))
+                return null;
             token = _cancellation.Token;
+            session = _session;
+            generation = _sessionEventGeneration;
         }
         try
         {
-            var approved = await _approvals.RequestAsync("tool", input.ToolName + "\n" + JsonSerializer.Serialize(input.ToolArgs), token);
-            return new() { PermissionDecision = approved && !token.IsCancellationRequested ? "allow" : "deny" };
+            var debugger = _debugger ?? throw new InvalidOperationException("Debugger state is unavailable.");
+            var target = mode == ApprovalMode.Assisted
+                ? await UpdateAssistedContextAsync(session ?? throw new InvalidOperationException("The SDK session is unavailable."), token)
+                : await debugger.GetTargetAsync(token);
+            token.ThrowIfCancellationRequested();
+            lock (_sync)
+            {
+                if (!ReferenceEquals(session, _session) || generation != _sessionEventGeneration || input.SessionId != _sessionId ||
+                    _mode != mode || !IsToolActive(input.ToolName))
+                    return new() { PermissionDecision = "deny" };
+                if (input.ToolName == "debugger_command")
+                {
+                    var command = DebuggerCommand(input.ToolArgs);
+                    if (!target.Available || string.IsNullOrWhiteSpace(command) || command.Length > 4096 || command.Contains('\0') || string.IsNullOrEmpty(input.ToolCallId))
+                        return new() { PermissionDecision = "deny", PermissionDecisionReason = "A stopped target and a valid correlated debugger command are required." };
+                    _debuggerReviews[input.ToolCallId] = new(target, command, mode);
+                }
+            }
+            return null;
         }
         catch (OperationCanceledException) { return new() { PermissionDecision = "deny" }; }
+        catch (Exception exception) when (exception is InvalidOperationException or IOException or RemoteRpcException)
+        {
+            _logger.LogError(exception, "Could not prepare tool permission review");
+            lock (_sync) _error = "Tool permission review could not be prepared: " + exception.Message;
+            Publish();
+            return new() { PermissionDecision = "deny", PermissionDecisionReason = "The host could not prepare the risk context." };
+        }
     }
+
+    private bool IsToolActive(string name) =>
+        _busy && _status != "Updating tools" && _toolConfigurationValid && _cancellation is { IsCancellationRequested: false } && _selectedTools.Contains(name);
 
     private async Task<PermissionDecision> ApprovePermissionAsync(PermissionRequest request, PermissionInvocation invocation)
     {
@@ -443,20 +483,32 @@ public sealed partial class ChatRuntime
         }
         try
         {
-            var approved = await _approvals.RequestAsync("permission", JsonSerializer.Serialize(request, request.GetType()), token,
-                allowAutomatic: request.ManagedApprovalRequired != true, fields: DescribePermission(request));
-            if (!approved || token.IsCancellationRequested) return PermissionDecision.Reject();
-            return new PermissionDecisionApproveOnce
+            bool assisted;
+            lock (_sync)
             {
-                ApprovedInteractively = request.ManagedApprovalRequired == true,
-                DecisionContext = request.ManagedApprovalRequired == true ? new()
+                assisted = _mode == ApprovalMode.Assisted;
+                if (CanUseAssistedApproval(request, invocation))
                 {
-                    Outcome = PermissionDecisionOutcome.PromptedUser,
-                    Source = PermissionDecisionSource.HumanResponse,
-                    ResponseCapability = PermissionResponseCapability.Interactive,
-                    Surface = PermissionDecisionSurface.Sdk
-                } : null
-            };
+                    return new PermissionDecisionApproveOnce
+                    {
+                        ApprovedInteractively = false,
+                        DecisionContext = new()
+                        {
+                            Outcome = PermissionDecisionOutcome.AutoApproved, Source = PermissionDecisionSource.AssistedApproval,
+                            ResponseCapability = PermissionResponseCapability.None, Surface = PermissionDecisionSurface.Sdk
+                        }
+                    };
+                }
+            }
+            var decision = await _approvals.RequestDecisionAsync("permission", JsonSerializer.Serialize(request, request.GetType()), token,
+                allowAutomatic: !RequiresHumanApproval(request, invocation),
+                fields: assisted ? [.. DescribePermission(request), .. AssistedFields(invocation)] : DescribePermission(request));
+            if (token.IsCancellationRequested) return PermissionDecision.Reject();
+            PermissionDecision result = decision.Approved
+                ? new PermissionDecisionApproveOnce { ApprovedInteractively = decision.Interactive }
+                : PermissionDecision.Reject();
+            result.DecisionContext = decision.Interactive ? HumanPermissionContext() : null;
+            return result;
         }
         catch (OperationCanceledException) { return PermissionDecision.Reject(); }
     }

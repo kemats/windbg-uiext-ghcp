@@ -219,7 +219,8 @@ public sealed class ChatPane : Grid
                     break;
                 case "mode":
                     if (!Enum.TryParse<ApprovalMode>(request.Mode, out var mode) || !Enum.IsDefined(mode)) throw new InvalidOperationException("Invalid mode.");
-                    runtime.SetMode(mode);
+                    await runtime.SetModeAsync(mode);
+                    Post("modeChanged", new { });
                     break;
                 case "reasoning":
                     await runtime.SetReasoningEffortAsync(request.ReasoningEffort ?? "");

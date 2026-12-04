@@ -85,7 +85,7 @@ jobs:
         run: |
           dotnet restore tests/McpStartupProbe.cs --locked-mode --source https://api.nuget.org/v3/index.json
           if ($LASTEXITCODE -ne 0) { throw 'MCP probe restore failed.' }
-          foreach ($scenario in @('delayed', 'stable', 'empty', 'denied')) {
+          foreach ($scenario in @('delayed', 'stable', 'empty', 'denied', 'assisted')) {
             dotnet run --file tests/McpStartupProbe.cs --configuration Release --no-restore -- $scenario
             if ($LASTEXITCODE -ne 0) { throw "MCP startup probe failed: $scenario" }
           }

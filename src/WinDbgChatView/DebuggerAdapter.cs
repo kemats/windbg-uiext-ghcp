@@ -22,7 +22,20 @@ internal sealed class DebuggerAdapter : IDebuggerAdapter
         _state = state;
     }
 
-    private TargetInfo ReadTarget() => new(_state.RunningState == RunningState.Stopped);
+    private TargetInfo ReadTarget()
+    {
+        var type = _state.TargetType;
+        var state = _state.RunningState;
+        var mode = type switch
+        {
+            DbgX.Interfaces.Enums.TargetType.LiveUser or DbgX.Interfaces.Enums.TargetType.LiveKernel => DebuggingMode.Live,
+            DbgX.Interfaces.Enums.TargetType.DumpUser or DbgX.Interfaces.Enums.TargetType.DumpKernel or DbgX.Interfaces.Enums.TargetType.DumpImage => DebuggingMode.Dump,
+            DbgX.Interfaces.Enums.TargetType.TtdUser or DbgX.Interfaces.Enums.TargetType.TtdKernel or
+                DbgX.Interfaces.Enums.TargetType.ReptUser or DbgX.Interfaces.Enums.TargetType.ReptKernel => DebuggingMode.Replay,
+            _ => DebuggingMode.Unknown
+        };
+        return new(state == RunningState.Stopped, mode, type.ToString(), state.ToString());
+    }
 
     public Task<TargetInfo> GetTargetAsync(CancellationToken cancellationToken) =>
         OnEngineAsync(() => Task.FromResult(ReadTarget()), cancellationToken);

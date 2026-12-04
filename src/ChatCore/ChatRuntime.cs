@@ -30,6 +30,7 @@ public sealed partial class ChatRuntime : IChatRuntime
     private Task? _turn;
     private string _sessionId = Guid.NewGuid().ToString("N");
     private string? _model;
+    private string? _organizationDefaultModelId;
     private string? _reasoningEffort;
     private string? _error;
     private string _status = "Disconnected";
@@ -51,7 +52,7 @@ public sealed partial class ChatRuntime : IChatRuntime
         {
             lock (_sync) return new(_sessionId, _mode, _busy, _status, _error, _model, _target,
                 _messages.ToArray(), _approvals.Pending, _models, _account, _usage.Info, _usage.Turns, _sessions, _title,
-                CurrentToolSettings(), _reasoningEffort, _questions.Pending);
+                CurrentToolSettings(), _reasoningEffort, _questions.Pending, _organizationDefaultModelId);
         }
     }
 
@@ -66,7 +67,13 @@ public sealed partial class ChatRuntime : IChatRuntime
     private void OnApprovalsChanged()
     {
         bool automatic;
-        lock (_sync) automatic = _mode == ApprovalMode.ApproveAll && _status != "Running command";
+        lock (_sync)
+        {
+            if (_mode == ApprovalMode.Assisted)
+                foreach (var (id, review) in _debuggerReviews.ToArray())
+                    if (review.Mode != ApprovalMode.Assisted) _debuggerReviews[id] = review with { Mode = ApprovalMode.Assisted };
+            automatic = _mode == ApprovalMode.ApproveAll && _status != "Running command";
+        }
         if (automatic) _approvals.ApproveAutomatic();
         Publish();
     }
@@ -148,19 +155,43 @@ public sealed partial class ChatRuntime : IChatRuntime
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (resumeId == _sessionId && _session is not null) return;
             var saved = resumeId is null ? null : (_store ?? throw new InvalidOperationException("Not connected")).Load(resumeId);
+            var client = _client ?? throw new InvalidOperationException("Not connected");
+            var selection = saved is null
+                ? SelectNewSessionModel(await client.Rpc.ManagedSettings.ResolveAsync(), model)
+                : (Model: saved.Model ?? _model ?? "auto",
+                    ReasoningEffort: saved.ReasoningEffort ?? _models.FirstOrDefault(item => item.Id == (saved.Model ?? _model ?? "auto"))?.DefaultReasoningEffort,
+                    OrganizationDefaultModelId: _organizationDefaultModelId);
+            var selectedModel = selection.Model;
+            var effort = selection.ReasoningEffort;
+            if (saved is not null && effort is not null) ValidateReasoningEffort(selectedModel, effort);
             await CancelAsync();
             SaveCurrent();
             var generation = ResetMcpSessionState();
             var identity = resumeId ?? Guid.NewGuid().ToString("N");
-            var client = _client ?? throw new InvalidOperationException("Not connected");
-            var selectedModel = saved?.Model ?? model ?? _model ?? "auto";
-            var effort = saved?.ReasoningEffort ?? _models.FirstOrDefault(item => item.Id == selectedModel)?.DefaultReasoningEffort;
-            if (effort is not null) ValidateReasoningEffort(selectedModel, effort);
             var next = saved?.HasConversation != true
                 ? await client.CreateSessionAsync(Configure(new CreateSessionOptions { SessionId = identity, Model = selectedModel,
+                    Permissions = new() { Mode = PermissionMode.Manual },
                     Inference = new() { ReasoningEffort = effort } }))
                 : await client.ResumeSessionAsync(identity, Configure(new ResumeSessionOptions { Model = selectedModel, ContinuePendingWork = false,
+                    Permissions = new() { Mode = PermissionMode.Manual },
                     Inference = new() { ReasoningEffort = effort } }));
+            var permissionResult = next.PermissionModeResult;
+            if (permissionResult is null || !permissionResult.Success || permissionResult.Mode != PermissionMode.Manual)
+            {
+                await next.DisposeAsync();
+                throw new InvalidOperationException("The SDK could not start the session with manual approval: " + (permissionResult?.Reason ?? "no confirmed manual mode"));
+            }
+            try
+            {
+                var currentModel = await next.Rpc.Model.GetCurrentAsync();
+                selectedModel = currentModel.ModelId;
+                effort = currentModel.ReasoningEffort;
+            }
+            catch
+            {
+                await next.DisposeAsync();
+                throw;
+            }
             _subscription?.Dispose();
             if (_session is not null) await _session.DisposeAsync();
             _session = next;
@@ -174,6 +205,7 @@ public sealed partial class ChatRuntime : IChatRuntime
                 _titleManuallySet = saved?.TitleManuallySet ?? false;
                 _mode = ApprovalMode.AskEveryTime;
                 _model = selectedModel;
+                _organizationDefaultModelId = selection.OrganizationDefaultModelId;
                 _reasoningEffort = effort;
                 _error = null;
                 _target = new(false);
@@ -187,6 +219,22 @@ public sealed partial class ChatRuntime : IChatRuntime
         finally { _lifecycle.Release(); }
     }
 
+    private (string Model, string? ReasoningEffort, string? OrganizationDefaultModelId) SelectNewSessionModel(
+        ManagedSettingsResolveResult settings, string? requestedModel)
+    {
+        if (settings.Resolved.FailClosed || settings.Diagnostics is { Count: > 0 })
+            throw new InvalidOperationException("Could not reliably resolve managed model settings. " +
+                string.Join(" ", settings.Diagnostics?.Select(item => item.Message) ?? []));
+        var managedModel = settings.Values?.Model;
+        if (managedModel is not null && string.IsNullOrWhiteSpace(managedModel))
+            throw new InvalidOperationException("Managed settings returned an empty default model.");
+        var selected = managedModel ?? requestedModel ?? _model ?? "auto";
+        var effort = managedModel is not null ? settings.Values?.EffortLevel : null;
+        effort ??= _models.FirstOrDefault(item => item.Id == selected)?.DefaultReasoningEffort;
+        var organizationDefault = settings.Meta?.Model?.Source == "server" ? managedModel : null;
+        return (selected, effort, organizationDefault);
+    }
+
     private T Configure<T>(T config) where T : SessionOptionsBase
     {
         var directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WinDbgCopilotChat", "runtime");
@@ -197,9 +245,9 @@ public sealed partial class ChatRuntime : IChatRuntime
         config.Tools.Definitions = [CopilotTool.DefineTool(ExecuteDebuggerAsync, factoryOptions: new AIFunctionFactoryOptions
             {
                 Name = "debugger_command",
-                Description = "Execute a WinDbg command on the current stopped target. Ask mode confirms execution and sharing; Approve all authorizes both."
+                Description = "Execute a WinDbg command on the current stopped target. Commands can alter a live target or affect the debugger host even with a dump. Execution uses SDK permissions. Manual and Assisted permissions require separate output-sharing approval; Allow all authorizes sharing except for Assisted-origin output."
             }),
-            CopilotTool.DefineTool(GetTargetDetailsAsync, factoryOptions: new AIFunctionFactoryOptions
+            CopilotTool.DefineTool(GetTargetDetailsAsync, new CopilotToolOptions { SkipPermission = true }, factoryOptions: new AIFunctionFactoryOptions
             {
                 Name = "debugger_target", Description = "Get the current target type, running state and processor architectures. Does not execute debugger commands."
             })];
@@ -215,6 +263,8 @@ public sealed partial class ChatRuntime : IChatRuntime
         config.Extensions.Enabled = false;
         config.Agents.IncludedBuiltInAgents = [];
         config.Permissions.OnRequest = ApprovePermissionAsync;
+        config.Permissions.Mode ??= SdkMode(_mode);
+        config.Policy.EnforceManagedModelDefaults = true;
         var generation = _sessionEventGeneration;
         config.Interaction.AskUserVariant = AskUserVariant.Elicitation;
         config.Interaction.OnElicitationRequest = context => AskUserAsync(generation, context);
@@ -392,6 +442,7 @@ public sealed partial class ChatRuntime : IChatRuntime
                 _status = "Thinking";
                 _toolTasks.Clear();
                 _toolOutputs.Clear();
+                _debuggerReviews.Clear();
                 var turnId = Guid.NewGuid().ToString("N");
                 var timestamp = DateTimeOffset.UtcNow;
                 _usage.BeginTurn(turnId, timestamp);
@@ -442,6 +493,7 @@ public sealed partial class ChatRuntime : IChatRuntime
             lock (_sync)
             {
                 _busy = false;
+                _debuggerReviews.Clear();
                 _status = cancelled ? "Cancelled" : "Ready";
                 CompleteAssistant();
                 _usage.CompleteTurn();
@@ -491,13 +543,13 @@ public sealed partial class ChatRuntime : IChatRuntime
         finally { Publish(); }
     }
 
-    private void ShowToolOutput(string callId, string output, string? title = null)
+    private void ShowToolOutput(string callId, string output, string? title = null, bool requiresSharing = false)
     {
         lock (_sync)
         {
             _toolOutputs[callId] = output;
             AppendActivity("tool-" + callId, "tool", title, output, false,
-                activityStatus: _mode == ApprovalMode.AskEveryTime ? "Awaiting output approval" : "In progress");
+                activityStatus: requiresSharing || _mode != ApprovalMode.ApproveAll ? "Awaiting output approval" : "In progress");
         }
         Publish();
     }
@@ -513,11 +565,18 @@ public sealed partial class ChatRuntime : IChatRuntime
     {
         if (!_busy || _cancellation is null) return "No active user turn.";
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _cancellation.Token);
-        ApprovalMode mode;
-        lock (_sync) mode = _mode;
-        return await new DebuggerTool(_debugger!, _approvals, output => ShowToolOutput(callId, output, "debugger_command: " + command),
+        DebuggerReview review;
+        lock (_sync)
+        {
+            if (!_debuggerReviews.Remove(callId, out var prepared))
+                throw new InvalidOperationException("The debugger command has no SDK permission context.");
+            review = prepared;
+            if (review.Command != command)
+                throw new InvalidOperationException("The debugger command does not match its permission context.");
+        }
+        return await new DebuggerTool(_debugger!, _approvals, output => ShowToolOutput(callId, output, "debugger_command: " + command, review.Mode == ApprovalMode.Assisted),
             () => { lock (_sync) return _mode; }, exception => _logger.LogError(exception, "Debugger command failed"))
-            .ExecuteAsync(command, _target, mode, linked.Token);
+            .ExecuteAsync(command, review.Target, review.Mode, linked.Token);
     }
 
     private Task<string> GetTargetDetailsAsync(ToolInvocation invocation, CancellationToken cancellationToken) =>
@@ -580,6 +639,7 @@ public sealed partial class ChatRuntime : IChatRuntime
     private void HandleSessionEvent(string identity, SessionEvent message, long? generation)
     {
         var titleChanged = false;
+        var permissionsChanged = false;
         lock (_sync)
         {
             if (_disposed || identity != _sessionId || (generation.HasValue && generation.Value != _sessionEventGeneration)) return;
@@ -587,6 +647,11 @@ public sealed partial class ChatRuntime : IChatRuntime
                 UpdateMcpStatus(mcpStatus.Data.ServerName, mcpStatus.Data.Status.ToString());
             else if (message is McpOauthRequiredEvent oauth)
                 UpdateMcpStatus(oauth.Data.ServerName, "needs-auth");
+            else if (message is SessionPermissionsChangedEvent permissions && permissions.Data.Mode is { } permissionMode)
+            {
+                _mode = HostMode(permissionMode);
+                permissionsChanged = true;
+            }
             else if (message is SessionUsageInfoEvent context) _usage.RecordContext(context.Data);
             else if (message is AssistantUsageEvent usage) _usage.RecordUsage(usage.Id.ToString(), usage.Data);
             else if (message is SessionModelChangeEvent model)
@@ -627,6 +692,7 @@ public sealed partial class ChatRuntime : IChatRuntime
                         AppendActivity("tool-" + progress.Data.ToolCallId, "tool", null, "\n" + progress.Data.ProgressMessage, false, true);
                     break;
                 case ToolExecutionCompleteEvent tool:
+                    _debuggerReviews.Remove(tool.Data.ToolCallId);
                     CompleteTool(tool.Data.ToolCallId,
                         tool.Data.Success ? tool.Data.Result?.DetailedContent ?? tool.Data.Result?.Content ?? "Completed"
                             : "Failed: " + JsonSerializer.Serialize(tool.Data.Error),
@@ -634,7 +700,8 @@ public sealed partial class ChatRuntime : IChatRuntime
             }
         }
         if (titleChanged) SaveCurrent();
-        Publish();
+        if (permissionsChanged) OnApprovalsChanged();
+        else Publish();
     }
 
     private void AppendAssistant(string messageId, string text, bool complete, string? model)
@@ -668,13 +735,6 @@ public sealed partial class ChatRuntime : IChatRuntime
         var item = new ChatMessage(id, role, content, complete, _usage.CurrentTurnId,
             previous?.Timestamp ?? DateTimeOffset.UtcNow, _model, Title: title ?? previous?.Title ?? "Tool", ActivityStatus: activityStatus);
         if (index < 0) _messages.Add(item); else _messages[index] = item;
-    }
-
-    public void SetMode(ApprovalMode mode)
-    {
-        if (!Enum.IsDefined(mode)) throw new ArgumentOutOfRangeException(nameof(mode));
-        lock (_sync) _mode = mode;
-        OnApprovalsChanged();
     }
 
     public bool ResolveApproval(string sessionId, string approvalId, bool approved) =>

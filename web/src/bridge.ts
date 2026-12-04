@@ -1,4 +1,4 @@
-export type Mode = 'AskEveryTime' | 'ApproveAll'
+export type Mode = 'AskEveryTime' | 'ApproveAll' | 'Assisted'
 export interface AttachmentInfo { name: string; mimeType: string; size: number; data?: string | null }
 export interface ChatAttachment { name: string; mimeType: string; data: string }
 export interface ModelPrices { batchSize: number | null; input: number | null; output: number | null; cacheRead: number | null; cacheWrite: number | null }
@@ -21,7 +21,7 @@ export interface ToolOption { id: string; name: string; group: string; descripti
 export interface McpOption { name: string; enabled: boolean; status: string; canAuthenticate?: boolean; canReauthenticate?: boolean }
 export interface ToolSettings { tools: ToolOption[]; servers: McpOption[]; configPath: string | null; error?: string | null }
 export interface Approval {
-  id: string; kind: 'execute' | 'share' | 'tool' | 'permission'; text: string
+  id: string; kind: 'share' | 'permission'; text: string
   fields?: { label: string; value: string }[] | null; requiresIndividualApproval?: boolean
 }
 export type QuestionValue = string | number | boolean | string[]
@@ -41,6 +41,7 @@ export interface Snapshot {
   sessions?: SessionEntry[] | null; sessionTitle?: string | null
   toolSettings?: ToolSettings | null
   reasoningEffort?: string | null; questions?: UserQuestion[] | null
+  organizationDefaultModelId?: string | null
 }
 export interface Envelope { version: number; sequence: number; type: string; payload: unknown }
 export interface Request {
@@ -183,9 +184,10 @@ function mockRequest(request: Request) {
       break
     case 'mode':
       mock.mode = request.mode!
-      if (mock.mode === 'ApproveAll' && mock.approvals.length && mock.status !== 'Running command') {
+      if (mock.mode === 'ApproveAll' && mock.approvals.some(approval => !approval.requiresIndividualApproval) && mock.status !== 'Running command') {
         executed = true; finish('Synthetic demo output. The command and output were automatically approved.')
       } else emit()
+      listeners.forEach(listener => listener({ version: 1, sequence: ++sequence, type: 'modeChanged', payload: {} }))
       break
     case 'cancel':
       clearInterval(timer); mock.busy = false; mock.status = 'Cancelled'; mock.approvals = []; mock.questions = []
@@ -213,7 +215,13 @@ function mockRequest(request: Request) {
         emit(); break
       }
       if (mock.mode === 'ApproveAll') { executed = true; finish('Synthetic demo output. The command and output were automatically approved.'); break }
-      mock.approvals = [{ id: crypto.randomUUID(), kind: 'execute', text: 'k' }]
+      if (mock.mode === 'Assisted') {
+        executed = true
+        mock.approvals = [{ id: crypto.randomUUID(), kind: 'share', text: 'DEMO OUTPUT\nexample!Worker\nexample!main', requiresIndividualApproval: true }]
+        emit(); break
+      }
+      mock.approvals = [{ id: crypto.randomUUID(), kind: 'permission', text: '{"kind":"custom-tool","toolName":"debugger_command","args":{"command":"k"}}',
+        fields: [{ label: 'Tool', value: 'debugger_command' }, { label: 'Command', value: 'k' }] }]
       emit(); break
     case 'question':
       if (!mock.questions?.some(question => question.id === request.questionId)) return
@@ -226,10 +234,10 @@ function mockRequest(request: Request) {
         mock.messages.push({ id: crypto.randomUUID(), role: 'tool', title: 'User command: ' + pending.text, text: request.approved ? 'Synthetic local output' : 'Command execution denied.', complete: true })
         mock.busy = false; mock.status = 'Ready'; mock.approvals = []; emit(); break
       }
-      if (!request.approved) { finish('The request was denied. No further debugger action was taken.'); return }
-      if (pending.kind === 'execute') {
+      if (!request.approved) { finish(pending.kind === 'share' ? 'The debugger output was not shared.' : 'The request was denied. No further debugger action was taken.'); return }
+      if (pending.kind === 'permission') {
         executed = true
-        mock.approvals = [{ ...pending, id: crypto.randomUUID(), kind: 'share', text: 'DEMO OUTPUT\nexample!Worker\nexample!main' }]
+        mock.approvals = [{ id: crypto.randomUUID(), kind: 'share', text: 'DEMO OUTPUT\nexample!Worker\nexample!main', requiresIndividualApproval: mock.mode === 'Assisted' }]
         emit()
       } else finish('## Stack summary\n\nThis is **synthetic demo output**, not a live target. The worker was called by `main`.\n\n```text\nexample!Worker\nexample!main\n```\n\n```mermaid\nflowchart TD\n  Main[main] --> Worker[Worker]\n```\n\nNo fault can be established from this sample stack alone.')
       break

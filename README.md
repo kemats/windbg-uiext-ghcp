@@ -50,7 +50,9 @@ The package is written to `artifacts/package`. Close WinDbg before installation.
 
 ## Using the extension
 
-In the WinDbg ribbon, select **Copilot > Chat** to open the chat pane. Opening the pane attempts to connect with saved authentication. If necessary, use the GitHub account menu to sign in. New and resumed chats use **Ask every time** by default so debugger commands and result sharing require confirmation.
+In the WinDbg ribbon, select **Copilot > Chat** to open the chat pane. Opening the pane attempts to connect with saved authentication. If necessary, use the GitHub account menu to sign in. New and resumed chats use **Manual permissions** by default: SDK execution permissions apply, and debugger output requires separate sharing approval. Use the footer's **Permissions** menu to select **Manual permissions**, **Assisted permissions**, or **Allow all**.
+
+New chats prefer the effective organization/device default model supplied by the SDK. When none is configured, they retain the selected model or use Auto. Reopened conversations retain their saved selection, subject to managed policy.
 
 See [Usage](docs/usage.md) for authentication, logging, sessions, attachments, models, tools, MCP servers, local data, and safety guidance.
 

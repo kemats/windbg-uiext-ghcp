@@ -2,13 +2,14 @@ import { useEffect, useRef, useState } from 'react'
 import type { MouseEvent as ReactMouseEvent } from 'react'
 import { ArrowUp, BookOpen, Check, Copy, ExternalLink, FileText, Github, History, Image, Info, LoaderCircle, LogIn, Paperclip, Plug, Plus, ShieldCheck, Square, Terminal, Volume2, X } from 'lucide-react'
 import { demo, initial, send, subscribe } from './bridge'
-import type { Mode, Snapshot } from './bridge'
+import type { Snapshot } from './bridge'
 import { Markdown } from './Markdown'
 import { useSpeech } from './useSpeech'
 import { credits, number, percent, time } from './metadata'
 import { ModelPicker } from './ModelPicker'
 import { ToolPicker } from './ToolPicker'
 import { QuestionForm } from './QuestionForm'
+import { PermissionMenu } from './PermissionMenu'
 import { Activity, Banner, ImagePreview, SessionHistory, SessionName } from './ChatExtras'
 import { fileAccept, fileSize, readAttachments } from './attachments'
 import type { DraftAttachment } from './attachments'
@@ -17,7 +18,9 @@ import './App.css'
 export default function App() {
   const [state, setState] = useState(initial)
   const [draft, setDraft] = useState('')
-  const [modelPending, setModelPending] = useState(false)
+  const [modelOperationPending, setModelPending] = useState(false)
+  const [modePending, setModePending] = useState(false)
+  const modelPending = modelOperationPending || modePending
   const [historyOpen, setHistoryOpen] = useState(false)
   const [accountOpen, setAccountOpen] = useState(false)
   const [sessionPending, setSessionPending] = useState(false)
@@ -58,6 +61,7 @@ export default function App() {
           if (identity && identity !== snapshot.sessionId) {
             setDraft(''); setAttachments([]); draftGeneration.current++; setHistoryOpen(false); setSessionPending(false)
             pendingSend.current = null; setSending(false); setError(null)
+            setModePending(false)
           }
           identity = snapshot.sessionId
           setState(snapshot); setConnecting(snapshot.status === 'Connecting')
@@ -70,13 +74,14 @@ export default function App() {
         }
         case 'host': setElevated((event.payload as { elevated: boolean }).elevated); break
         case 'theme': setTheme((event.payload as { theme: string }).theme); break
-        case 'error': setError((event.payload as { message: string }).message); setConnecting(false); setModelPending(false); setSessionPending(false); setSending(false); pendingSend.current = null; break
+        case 'error': setError((event.payload as { message: string }).message); setConnecting(false); setModelPending(false); setModePending(false); setSessionPending(false); setSending(false); pendingSend.current = null; break
         case 'sessionChanged': setSessionPending(false); break
         case 'signInCancelled': setConnecting(false); break
         case 'modelChanged': case 'toolsChanged': setModelPending(false); break
+        case 'modeChanged': setModePending(false); break
         case 'connecting': setConnecting(true); break
         case 'disconnected':
-          setConnecting(false); setState(initial); setSessionPending(false); setModelPending(false)
+          setConnecting(false); setState(initial); setSessionPending(false); setModelPending(false); setModePending(false)
           setDraft(''); setAttachments([]); draftGeneration.current++; identity = ''; break
       }
     })
@@ -253,16 +258,19 @@ export default function App() {
           </div>}
         </div>}
       </article>})}
-      {state.approvals.map(approval => <section className="approval" key={approval.id} aria-label={approval.kind === 'share' ? 'Share output approval' : approval.kind === 'execute' ? 'Execute command approval' : 'Tool permission approval'}>
-        <div className="approval-heading"><ShieldCheck size={17} /><h2>{approval.kind === 'share' ? 'Share output with Copilot?' : approval.kind === 'execute' ? 'Run debugger command?' : 'Allow tool access and result sharing?'}</h2></div>
-        {approval.requiresIndividualApproval && <p className="individual-approval">Managed policy requires your individual approval, even in Approve all mode.</p>}
+      {state.approvals.map(approval => <section className="approval" key={approval.id} aria-label={approval.kind === 'share' ? 'Share output approval' : 'Tool permission approval'}>
+        <div className="approval-heading"><ShieldCheck size={17} /><h2>{approval.kind === 'share' ? 'Share output with Copilot?' : 'Allow tool access?'}</h2></div>
+        {approval.kind === 'permission' && <p>Debugger output sharing is handled separately; other tool results are returned directly to Copilot.</p>}
+        {approval.requiresIndividualApproval && <p className="individual-approval">{approval.kind === 'share'
+          ? 'Sharing this debugger output requires your approval, including after a mode change.'
+          : 'Managed policy requires your individual approval, even in Allow all mode.'}</p>}
         {approval.fields?.length ? <>
           <dl className="permission-fields">{approval.fields.map((field, index) => <div key={index}><dt>{field.label}</dt><dd><pre>{field.value}</pre></dd></div>)}</dl>
           <details className="permission-raw"><summary>Full permission request</summary><pre>{approval.text}</pre></details>
         </> : <pre>{approval.text || '(No output)'}</pre>}
         <div className="approval-actions">
           <button onClick={() => request('approval', { approvalId: approval.id, approved: false })}><X size={14} />Deny</button>
-          <button className="primary" onClick={() => request('approval', { approvalId: approval.id, approved: true })}><Check size={14} />{approval.kind === 'share' ? 'Share output' : approval.kind === 'execute' ? 'Run command' : 'Allow'}</button>
+          <button className="primary" onClick={() => request('approval', { approvalId: approval.id, approved: true })}><Check size={14} />{approval.kind === 'share' ? 'Share output' : 'Allow'}</button>
         </div>
       </section>)}
       {state.questions?.map(question => <QuestionForm key={`${state.sessionId}-${question.id}`} question={question}
@@ -280,7 +288,8 @@ export default function App() {
     </div>}
     {(error || state.error || speech.error) && <Banner key={state.sessionId + (error || state.error || speech.error)} text={error || state.error || speech.error || ''} kind="error" />}
     {elevated && <Banner key="elevated-process" text="WinDbg is running as administrator. Copilot tools and commands also run with administrator privileges." kind="warning" />}
-    {state.mode === 'ApproveAll' && <Banner key={state.sessionId + '-auto'} text="Approve all: commands and result sharing are automatically approved, including enabled built-in and MCP tools. Tools may access files, contact services or execute code." kind="warning" />}
+    {state.mode === 'ApproveAll' && <Banner key={state.sessionId + '-auto'} text="Allow all: eligible commands and result sharing are automatically approved. Assisted debugger output and managed-policy requests still require your approval. Tools may access files, contact services or execute code." kind="warning" />}
+    {state.mode === 'Assisted' && <Banner key={state.sessionId + '-assisted'} text="Assisted permissions: a model reviews eligible tool actions. Debugger output still needs your approval. Reviews can use additional AI credits and are not a sandbox." kind="warning" />}
     <footer>
       <form className="composer" onSubmit={event => { event.preventDefault(); submit() }} onPaste={event => {
         const files = Array.from(event.clipboardData.files)
@@ -309,7 +318,8 @@ export default function App() {
             <button type="button" className="icon" aria-label="Add attachments" title="Add attachments" disabled={state.busy || sending || modelPending || readingFiles} onClick={() => fileInput.current?.click()}>
               {readingFiles ? <LoaderCircle size={15} className="spin" /> : <Paperclip size={15} />}
             </button>
-            <ModelPicker models={state.models} selected={state.model} disabled={!state.sessionId || state.busy || sessionPending || modelPending || sending || readingFiles} onSelect={model => {
+            <ModelPicker models={state.models} selected={state.model} organizationDefaultModelId={state.organizationDefaultModelId}
+              disabled={!state.sessionId || state.busy || sessionPending || modelPending || sending || readingFiles} onSelect={model => {
               setError(null); setModelPending(true); request('model', { model })
             }} />
             {!!state.models.find(model => model.id === state.model)?.reasoningEfforts?.length && <select className="reasoning-effort" aria-label="Reasoning effort"
@@ -325,16 +335,14 @@ export default function App() {
               onAuthenticate={(server, forceReauth) => { setError(null); setModelPending(true); request(forceReauth ? 'reauthenticateMcp' : 'authenticateMcp', { text: server }) }}
               onReload={() => { setError(null); setModelPending(true); request('reloadTools') }} />
           </div>
-          {state.busy ? <button type="button" className="icon stop" title="Cancel response" aria-label="Cancel response" disabled={modelPending || state.status === 'Switching model' || state.status === 'Updating tools'} onClick={() => request('cancel')}><Square size={15} /></button>
+          {state.busy ? <button type="button" className="icon stop" title="Cancel response" aria-label="Cancel response" disabled={modelOperationPending || state.status === 'Switching model' || state.status === 'Updating tools'} onClick={() => request('cancel')}><Square size={15} /></button>
             : <button type="submit" className="icon primary" title={attachments.length ? 'Send message and attachments to Copilot' : 'Send message'} aria-label="Send message" disabled={(!draft.trim() && !attachments.length) || connecting || sessionPending || modelPending || sending || readingFiles || !state.sessionId}><ArrowUp size={19} /></button>}
         </div>
       </form>
       <div className="footer-meta">
         <div className="footer-left">
-          <div className="mode-switch" role="group" aria-label="Execution approval mode">
-            {(['AskEveryTime', 'ApproveAll'] as Mode[]).map(mode => <button type="button" key={mode} aria-pressed={state.mode === mode} disabled={!state.sessionId}
-              onClick={() => request('mode', { mode })}>{mode === 'AskEveryTime' ? 'Ask every time' : 'Approve all'}</button>)}
-          </div>
+          <PermissionMenu key={state.sessionId} mode={state.mode} disabled={!state.sessionId || modelPending || sessionPending || sending}
+            onSelect={mode => { setError(null); setModePending(true); request('mode', { mode }) }} />
           <span className={`status ${state.busy ? 'working' : ''}`} role="status">{(state.busy || connecting) && <LoaderCircle size={12} className="spin" />}{connecting ? 'Connecting' : state.status === 'Ready' || state.status === 'Disconnected' ? '' : state.status}</span>
         </div>
         {sessionInfo}

@@ -1,6 +1,7 @@
 namespace Contracts;
 
-public enum ApprovalMode { AskEveryTime, ApproveAll }
+public enum ApprovalMode { AskEveryTime, ApproveAll, Assisted }
+public enum DebuggingMode { Unknown, Live, Dump, Replay }
 public enum ChatLogLevel { Trace, Debug, Information, Warning, Error, Critical, None }
 
 public interface IChatLogSink
@@ -9,7 +10,7 @@ public interface IChatLogSink
     void Log(ChatLogLevel level, string category, string message, Exception? exception = null);
 }
 
-public sealed record TargetInfo(bool Available);
+public sealed record TargetInfo(bool Available, DebuggingMode Mode = DebuggingMode.Unknown, string? Kind = null, string? State = null);
 public sealed record ChatMessage(string Id, string Role, string Text, bool Complete,
     string? TurnId = null, DateTimeOffset? Timestamp = null, string? Model = null, AttachmentInfo[]? Attachments = null,
     string? Title = null, string? ActivityStatus = null);
@@ -43,7 +44,7 @@ public sealed record ChatSnapshot(string SessionId, ApprovalMode Mode, bool Busy
     ChatMessage[] Messages, ApprovalRequest[] Approvals, ModelOption[] Models,
     AccountInfo? Account = null, SessionInfo? Info = null, TurnInfo[]? Turns = null,
     SessionEntry[]? Sessions = null, string? SessionTitle = null, ToolSettings? ToolSettings = null,
-    string? ReasoningEffort = null, UserQuestion[]? Questions = null);
+    string? ReasoningEffort = null, UserQuestion[]? Questions = null, string? OrganizationDefaultModelId = null);
 
 public interface IDebuggerAdapter
 {
@@ -69,7 +70,7 @@ public interface IChatRuntime : IAsyncDisposable
     Task RunCommandAsync(string command);
     Task SendAsync(string prompt, ChatAttachment[]? attachments = null);
     Task CancelAsync();
-    void SetMode(ApprovalMode mode);
+    Task SetModeAsync(ApprovalMode mode);
     bool ResolveApproval(string sessionId, string approvalId, bool approved);
     bool ResolveQuestion(string sessionId, string questionId, string action, Dictionary<string, System.Text.Json.JsonElement>? values);
 }
