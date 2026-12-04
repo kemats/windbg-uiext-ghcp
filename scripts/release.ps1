@@ -25,8 +25,14 @@ foreach ($relative in @('WinDbgChatView.dll', 'WinDbgCopilot.Contracts.dll',
     $productVersion = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($path).ProductVersion
     if ($productVersion.Split('+', 2)[0] -cne $Version) { throw "Version mismatch in $relative. Build with -Version $Version first." }
 }
-$cli = Join-Path $package "WinDbgCopilotChat/core/runtimes/$rid/native/copilot.exe"
-if (!(Test-Path $cli -PathType Leaf)) { throw 'Packaged Copilot CLI is missing.' }
+$runtimeHashes = [ordered]@{}
+foreach ($name in @('copilot-runtime.exe', 'runtime.node', 'copilot_runtime.dll')) {
+    $path = Join-Path $package "WinDbgCopilotChat/core/runtimes/$rid/native/$name"
+    if (!(Test-Path $path -PathType Leaf) -or (Get-Item $path).Length -eq 0) {
+        throw "Packaged Copilot runtime is incomplete: missing $name."
+    }
+    $runtimeHashes[$name] = (Get-FileHash $path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
 if (Test-Path $staging) { Remove-Item $staging -Recurse -Force }
 New-Item (Join-Path $staging 'artifacts') -ItemType Directory -Force | Out-Null
 Copy-Item $package (Join-Path $staging 'artifacts/package') -Recurse
@@ -41,7 +47,7 @@ if (Test-Path (Join-Path $root 'LICENSE') -PathType Leaf) { Copy-Item (Join-Path
 $metadata = [ordered]@{
     version = $Version
     architecture = $rid
-    copilotCliSha256 = (Get-FileHash $cli -Algorithm SHA256).Hash.ToLowerInvariant()
+    copilotRuntimeSha256 = $runtimeHashes
 }
 $metadata | ConvertTo-Json | Set-Content (Join-Path $staging 'release.json') -Encoding utf8NoBOM
 $archive = Join-Path $release "WinDbgCopilotChat-$Version-$rid.zip"

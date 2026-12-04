@@ -9,7 +9,7 @@ public sealed class ApprovalTests
 {
     private static readonly TargetInfo Target = new(true);
 
-    #pragma warning disable GHCP001
+    #pragma warning disable MCPSDK001
     [Theory]
     [InlineData(null, true, false, true)]
     [InlineData("*", true, false, true)]
@@ -22,16 +22,16 @@ public sealed class ApprovalTests
     {
         await using var runtime = new ChatRuntime();
         const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
-        var definitions = (Dictionary<string, GitHub.Copilot.McpServerConfig>)typeof(ChatRuntime).GetField("_mcpDefinitions", flags)!.GetValue(runtime)!;
-        definitions["server"] = new GitHub.Copilot.McpHttpServerConfig { Url = "https://example.com/mcp", Tools = filter is null ? null : filter.Length == 0 ? [] : [filter] };
+        var definitions = (Dictionary<string, Microsoft.Copilot.McpServerConfig>)typeof(ChatRuntime).GetField("_mcpDefinitions", flags)!.GetValue(runtime)!;
+        definitions["server"] = new Microsoft.Copilot.McpHttpServerConfig { Url = "https://example.com/mcp", Tools = filter is null ? null : filter.Length == 0 ? [] : [filter] };
         if (enabled) ((HashSet<string>)typeof(ChatRuntime).GetField("_enabledServers", flags)!.GetValue(runtime)!).Add("server");
-        var metadata = new List<GitHub.Copilot.Rpc.CurrentToolMetadata>();
+        var metadata = new List<Microsoft.Copilot.Rpc.CurrentToolMetadata>();
         if (present) metadata.Add(new() { Name = "server-read", McpServerName = "server", McpToolName = "read" });
         var missing = Assert.IsType<string[]>(typeof(ChatRuntime).GetMethod("FindMissingMcpServers", flags)!.Invoke(runtime,
             [metadata, new Dictionary<string, string[]> { ["server"] = ["read"], ["unknown"] = ["read"] }]));
         Assert.Equal(expected ? ["server"] : Array.Empty<string>(), missing);
     }
-    #pragma warning restore GHCP001
+    #pragma warning restore MCPSDK001
 
     [Theory]
     [InlineData("unknown")]
@@ -44,11 +44,11 @@ public sealed class ApprovalTests
         await using var runtime = new ChatRuntime();
         const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
         if (scenario != "disconnected")
-            typeof(ChatRuntime).GetField("_client", flags)!.SetValue(runtime, new GitHub.Copilot.CopilotClient(new GitHub.Copilot.CopilotClientOptions()));
-        var definitions = (Dictionary<string, GitHub.Copilot.McpServerConfig>)typeof(ChatRuntime).GetField("_mcpDefinitions", flags)!.GetValue(runtime)!;
+            typeof(ChatRuntime).GetField("_client", flags)!.SetValue(runtime, new Microsoft.Copilot.CopilotClient(new Microsoft.Copilot.CopilotClientOptions { Mode = Microsoft.Copilot.CopilotClientMode.CodingAgent }));
+        var definitions = (Dictionary<string, Microsoft.Copilot.McpServerConfig>)typeof(ChatRuntime).GetField("_mcpDefinitions", flags)!.GetValue(runtime)!;
         if (scenario != "unknown") definitions["server"] = scenario == "stdio"
-            ? new GitHub.Copilot.McpStdioServerConfig { Command = "unused" }
-            : new GitHub.Copilot.McpHttpServerConfig { Url = "https://example.com/mcp" };
+            ? new Microsoft.Copilot.McpStdioServerConfig { Command = "unused" }
+            : new Microsoft.Copilot.McpHttpServerConfig { Url = "https://example.com/mcp" };
         if (scenario != "disabled") ((HashSet<string>)typeof(ChatRuntime).GetField("_enabledServers", flags)!.GetValue(runtime)!).Add("server");
         typeof(ChatRuntime).GetMethod("ResetMcpSessionState", flags)!.Invoke(runtime, null);
         if (scenario == "busy") typeof(ChatRuntime).GetField("_busy", flags)!.SetValue(runtime, true);
@@ -61,15 +61,15 @@ public sealed class ApprovalTests
     {
         await using var runtime = new ChatRuntime();
         const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
-        var definitions = (Dictionary<string, GitHub.Copilot.McpServerConfig>)typeof(ChatRuntime).GetField("_mcpDefinitions", flags)!.GetValue(runtime)!;
-        definitions["server"] = new GitHub.Copilot.McpHttpServerConfig { Url = "https://example.com/mcp" };
+        var definitions = (Dictionary<string, Microsoft.Copilot.McpServerConfig>)typeof(ChatRuntime).GetField("_mcpDefinitions", flags)!.GetValue(runtime)!;
+        definitions["server"] = new Microsoft.Copilot.McpHttpServerConfig { Url = "https://example.com/mcp" };
         ((HashSet<string>)typeof(ChatRuntime).GetField("_enabledServers", flags)!.GetValue(runtime)!).Add("server");
         var reset = typeof(ChatRuntime).GetMethod("ResetMcpSessionState", flags)!;
         var onEvent = typeof(ChatRuntime).GetMethod("OnSessionEvent", flags)!;
         var refresh = typeof(ChatRuntime).GetField("_mcpRefreshRequested", flags)!;
         var identity = runtime.Snapshot.SessionId;
         void Emit(long generation, string status) => onEvent.Invoke(runtime, [generation, identity,
-            new GitHub.Copilot.SessionMcpServerStatusChangedEvent { Data = new() { ServerName = "server", Status = new(status) } }]);
+            new Microsoft.Copilot.SessionMcpServerStatusChangedEvent { Data = new() { ServerName = "server", Status = new(status) } }]);
         var oldGeneration = (long)reset.Invoke(runtime, null)!;
         Emit(oldGeneration, "connected");
         Assert.True((bool)refresh.GetValue(runtime)!);
@@ -84,7 +84,7 @@ public sealed class ApprovalTests
         Assert.True(Assert.Single(runtime.Snapshot.ToolSettings!.Servers).CanAuthenticate);
         typeof(ChatRuntime).GetField("_busy", flags)!.SetValue(runtime, true);
         var sessionField = typeof(ChatRuntime).GetField("_session", flags)!;
-        var session = System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(GitHub.Copilot.CopilotSession));
+        var session = System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(Microsoft.Copilot.CopilotSession));
         GC.SuppressFinalize(session);
         sessionField.SetValue(runtime, session);
         try
@@ -106,8 +106,8 @@ public sealed class ApprovalTests
     {
         await using var runtime = new ChatRuntime();
         const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
-        var definitions = (Dictionary<string, GitHub.Copilot.McpServerConfig>)typeof(ChatRuntime).GetField("_mcpDefinitions", flags)!.GetValue(runtime)!;
-        definitions["server"] = new GitHub.Copilot.McpHttpServerConfig { Url = "https://example.com/mcp" };
+        var definitions = (Dictionary<string, Microsoft.Copilot.McpServerConfig>)typeof(ChatRuntime).GetField("_mcpDefinitions", flags)!.GetValue(runtime)!;
+        definitions["server"] = new Microsoft.Copilot.McpHttpServerConfig { Url = "https://example.com/mcp" };
         var enabled = (HashSet<string>)typeof(ChatRuntime).GetField("_enabledServers", flags)!.GetValue(runtime)!;
         enabled.Add("server");
         var onEvent = typeof(ChatRuntime).GetMethod("OnEvent", flags)!;
@@ -117,7 +117,7 @@ public sealed class ApprovalTests
         var publications = 0;
         runtime.Changed += _ => publications++;
         void Status(string status, string? session = null, string server = "server") => onEvent.Invoke(runtime, [session ?? identity,
-            new GitHub.Copilot.SessionMcpServerStatusChangedEvent { Data = new() { ServerName = server, Status = new(status) } }]);
+            new Microsoft.Copilot.SessionMcpServerStatusChangedEvent { Data = new() { ServerName = server, Status = new(status) } }]);
         Status("pending");
         Assert.Equal("pending", Assert.Single(runtime.Snapshot.ToolSettings!.Servers).Status);
         Assert.False(runtime.Snapshot.Busy);
@@ -129,7 +129,7 @@ public sealed class ApprovalTests
         Assert.Equal("needs-auth", Assert.Single(runtime.Snapshot.ToolSettings!.Servers).Status);
         Status("connected");
         Assert.False(Assert.Single(runtime.Snapshot.ToolSettings!.Servers).CanAuthenticate);
-        onEvent.Invoke(runtime, [identity, new GitHub.Copilot.McpOauthRequiredEvent
+        onEvent.Invoke(runtime, [identity, new Microsoft.Copilot.McpOauthRequiredEvent
         { Data = new() { Reason = new("missing-credentials"), RequestId = "request", ServerName = "server", ServerUrl = "https://example.com/mcp" } }]);
         Assert.True(Assert.Single(runtime.Snapshot.ToolSettings!.Servers).CanAuthenticate);
         Status("failed", server: "unknown");
@@ -153,8 +153,8 @@ public sealed class ApprovalTests
         var log = new RecordingLogSink();
         await using var runtime = new ChatRuntime(log);
         const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
-        var definitions = (Dictionary<string, GitHub.Copilot.McpServerConfig>)typeof(ChatRuntime).GetField("_mcpDefinitions", flags)!.GetValue(runtime)!;
-        definitions["server"] = new GitHub.Copilot.McpHttpServerConfig
+        var definitions = (Dictionary<string, Microsoft.Copilot.McpServerConfig>)typeof(ChatRuntime).GetField("_mcpDefinitions", flags)!.GetValue(runtime)!;
+        definitions["server"] = new Microsoft.Copilot.McpHttpServerConfig
         {
             Url = "https://secret.example/mcp",
             Headers = new Dictionary<string, string> { ["Authorization"] = "Bearer secret" }
@@ -180,9 +180,9 @@ public sealed class ApprovalTests
     [InlineData("needs-auth", true, false, false)]
     public void McpSignInIsAvailableOnlyWhenAuthenticationIsRequired(string status, bool enabled, bool http, bool expected)
     {
-        GitHub.Copilot.McpServerConfig definition = http
-            ? new GitHub.Copilot.McpHttpServerConfig { Url = "https://example.com/mcp" }
-            : new GitHub.Copilot.McpStdioServerConfig { Command = "unused" };
+        Microsoft.Copilot.McpServerConfig definition = http
+            ? new Microsoft.Copilot.McpHttpServerConfig { Url = "https://example.com/mcp" }
+            : new Microsoft.Copilot.McpStdioServerConfig { Command = "unused" };
         var method = typeof(ChatRuntime).GetMethod("CreateMcpOption", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
         var option = Assert.IsType<McpOption>(method.Invoke(null, ["server", enabled, status, definition]));
         Assert.Equal(expected, option.CanAuthenticate);
@@ -203,11 +203,11 @@ public sealed class ApprovalTests
         await using var runtime = new ChatRuntime();
         const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
         if (scenario != "disconnected")
-            typeof(ChatRuntime).GetField("_client", flags)!.SetValue(runtime, new GitHub.Copilot.CopilotClient(new GitHub.Copilot.CopilotClientOptions()));
-        var definitions = (Dictionary<string, GitHub.Copilot.McpServerConfig>)typeof(ChatRuntime).GetField("_mcpDefinitions", flags)!.GetValue(runtime)!;
+            typeof(ChatRuntime).GetField("_client", flags)!.SetValue(runtime, new Microsoft.Copilot.CopilotClient(new Microsoft.Copilot.CopilotClientOptions { Mode = Microsoft.Copilot.CopilotClientMode.CodingAgent }));
+        var definitions = (Dictionary<string, Microsoft.Copilot.McpServerConfig>)typeof(ChatRuntime).GetField("_mcpDefinitions", flags)!.GetValue(runtime)!;
         if (scenario != "unknown") definitions["server"] = scenario == "stdio"
-            ? new GitHub.Copilot.McpStdioServerConfig { Command = "unused" }
-            : new GitHub.Copilot.McpHttpServerConfig { Url = "https://example.com/mcp" };
+            ? new Microsoft.Copilot.McpStdioServerConfig { Command = "unused" }
+            : new Microsoft.Copilot.McpHttpServerConfig { Url = "https://example.com/mcp" };
         if (scenario != "disabled") ((HashSet<string>)typeof(ChatRuntime).GetField("_enabledServers", flags)!.GetValue(runtime)!).Add("server");
         if (scenario == "busy") typeof(ChatRuntime).GetField("_busy", flags)!.SetValue(runtime, true);
         if (scenario is "busy" or "disconnected") await Assert.ThrowsAsync<InvalidOperationException>(() => runtime.AuthenticateMcpAsync("server"));
@@ -426,7 +426,7 @@ public sealed class ApprovalTests
         finally { System.IO.Directory.Delete(directory, true); }
     }
 
-    #pragma warning disable GHCP001
+    #pragma warning disable MCPSDK001
     [Theory]
     [InlineData("powershell", "bash")]
     [InlineData("bash", "powershell")]
@@ -440,7 +440,7 @@ public sealed class ApprovalTests
         enabled.Add("example");
         var shellTools = new[] { shell, "read_" + shell, "stop_" + shell, "list_" + shell };
         var metadata = new[] { "skill", "ask_user", "agent", "task", "view", "str_replace_editor", "grep", "glob" }.Concat(shellTools)
-            .Select(name => new GitHub.Copilot.Rpc.CurrentToolMetadata { Name = name, Description = "Session-specific " + name }).ToList();
+            .Select(name => new Microsoft.Copilot.Rpc.CurrentToolMetadata { Name = name, Description = "Session-specific " + name }).ToList();
         metadata.Add(new() { Name = "example-task", McpServerName = "example", McpToolName = "task" });
         metadata.Add(new() { Name = "disabled-task", McpServerName = "disabled", McpToolName = "task" });
         var update = typeof(ChatRuntime).GetMethod("UpdateToolCatalog", flags)!;
@@ -456,11 +456,11 @@ public sealed class ApprovalTests
             Assert.Contains(catalog, tool => tool.Id == name);
         Assert.Equal("Session-specific view", Assert.Single(catalog, tool => tool.Id == "view").Description);
         Assert.Contains("view", selected);
-        update.Invoke(runtime, [new List<GitHub.Copilot.Rpc.CurrentToolMetadata> { new() { Name = shell } }]);
+        update.Invoke(runtime, [new List<Microsoft.Copilot.Rpc.CurrentToolMetadata> { new() { Name = shell } }]);
         Assert.DoesNotContain(runtime.Snapshot.ToolSettings!.Tools, tool => tool.Id == "view");
         Assert.DoesNotContain("view", selected);
     }
-    #pragma warning restore GHCP001
+    #pragma warning restore MCPSDK001
 
     [Fact]
     public void McpConfigurationReadsVscodeAndSdkFormatsWithoutStartingServers()
@@ -470,7 +470,7 @@ public sealed class ApprovalTests
             "remote":{"type":"http","url":"https://example.com/mcp","tools":["read"],"timeout":10000}}}
             """);
         var servers = ToolConfiguration.Parse(document.RootElement, System.IO.Path.GetTempPath());
-        var local = Assert.IsType<GitHub.Copilot.McpStdioServerConfig>(servers["local"]);
+        var local = Assert.IsType<Microsoft.Copilot.McpStdioServerConfig>(servers["local"]);
         Assert.Equal(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), Assert.Single(local.Args!));
         Assert.Equal("test", local.Env!["MODE"]);
         Assert.Equal("read", Assert.Single(servers["remote"].Tools!));
@@ -514,37 +514,79 @@ public sealed class ApprovalTests
     {
         await using var runtime = new ChatRuntime();
         const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
-        var config = (GitHub.Copilot.SessionConfig)typeof(ChatRuntime).GetMethod("Configure", flags)!
-            .MakeGenericMethod(typeof(GitHub.Copilot.SessionConfig)).Invoke(runtime, [new GitHub.Copilot.SessionConfig()])!;
-        Assert.Equal(new[] { "debugger_command", "debugger_target" }, config.AvailableTools);
-        Assert.Empty(config.McpServers!);
-        Assert.Equal(GitHub.Copilot.McpOAuthTokenStorageMode.Persistent, config.McpOAuthTokenStorage);
-        var input = new GitHub.Copilot.PreToolUseHookInput { SessionId = runtime.Snapshot.SessionId, ToolName = "view" };
-        var invoke = new GitHub.Copilot.HookInvocation();
-        Assert.Equal("deny", (await config.Hooks!.OnPreToolUse!(input, invoke))!.PermissionDecision);
+        var config = (Microsoft.Copilot.CreateSessionOptions)typeof(ChatRuntime).GetMethod("Configure", flags)!
+            .MakeGenericMethod(typeof(Microsoft.Copilot.CreateSessionOptions)).Invoke(runtime, [new Microsoft.Copilot.CreateSessionOptions()])!;
+        Assert.Equal(new[] { "debugger_command", "debugger_target" }, config.Tools.AvailableTools);
+        Assert.Empty(config.Mcp.Servers!);
+        Assert.Equal(Microsoft.Copilot.McpOAuthTokenStorageMode.Persistent, config.Mcp.OauthTokenStorage);
+        var input = new Microsoft.Copilot.PreToolUseHookInput { SessionId = runtime.Snapshot.SessionId, ToolName = "view" };
+        var invoke = new Microsoft.Copilot.HookInvocation();
+        Assert.Equal("deny", (await config.Hooks.Handlers!.OnPreToolUse!(input, invoke))!.PermissionDecision);
         typeof(ChatRuntime).GetField("_busy", flags)!.SetValue(runtime, true);
         var cancellation = new CancellationTokenSource();
         typeof(ChatRuntime).GetField("_cancellation", flags)!.SetValue(runtime, cancellation);
-        Assert.Equal("deny", (await config.Hooks.OnPreToolUse(input, invoke))!.PermissionDecision);
+        Assert.Equal("deny", (await config.Hooks.Handlers!.OnPreToolUse(input, invoke))!.PermissionDecision);
         var selected = (HashSet<string>)typeof(ChatRuntime).GetField("_selectedTools", flags)!.GetValue(runtime)!;
         selected.Add("view");
-        var pending = config.Hooks.OnPreToolUse(input, invoke);
+        var pending = config.Hooks.Handlers!.OnPreToolUse(input, invoke);
         var approval = Assert.Single(runtime.Snapshot.Approvals);
         Assert.Equal("tool", approval.Kind);
         runtime.ResolveApproval(runtime.Snapshot.SessionId, approval.Id, false);
         Assert.Equal("deny", (await pending)!.PermissionDecision);
         runtime.SetMode(ApprovalMode.ApproveAll);
-        Assert.Equal("allow", (await config.Hooks.OnPreToolUse(input, invoke))!.PermissionDecision);
+        Assert.Equal("allow", (await config.Hooks.Handlers!.OnPreToolUse(input, invoke))!.PermissionDecision);
         selected.Remove("view");
-        Assert.Equal("deny", (await config.Hooks.OnPreToolUse(input, invoke))!.PermissionDecision);
+        Assert.Equal("deny", (await config.Hooks.Handlers!.OnPreToolUse(input, invoke))!.PermissionDecision);
         selected.Add("view");
         runtime.SetMode(ApprovalMode.AskEveryTime);
-        var cancelled = config.Hooks.OnPreToolUse(input, invoke);
+        var cancelled = config.Hooks.Handlers!.OnPreToolUse(input, invoke);
         Assert.Single(runtime.Snapshot.Approvals);
         cancellation.Cancel();
         Assert.Equal("deny", (await cancelled)!.PermissionDecision);
-        Assert.Equal("deny", (await config.Hooks.OnPreToolUse(input, invoke))!.PermissionDecision);
+        Assert.Equal("deny", (await config.Hooks.Handlers!.OnPreToolUse(input, invoke))!.PermissionDecision);
     }
+
+    #pragma warning disable MCPSDK001
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task ManagedPermissionsRequireIndividualConsentEvenInApproveAll(bool managed, bool approve)
+    {
+        await using var runtime = new ChatRuntime();
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var cancellation = new CancellationTokenSource();
+        typeof(ChatRuntime).GetField("_busy", flags)!.SetValue(runtime, true);
+        typeof(ChatRuntime).GetField("_cancellation", flags)!.SetValue(runtime, cancellation);
+        runtime.SetMode(ApprovalMode.ApproveAll);
+        var handler = typeof(ChatRuntime).GetMethod("ApprovePermissionAsync", flags)!;
+        var pending = Assert.IsAssignableFrom<Task<Microsoft.Copilot.Rpc.PermissionDecision>>(handler.Invoke(runtime,
+            [new Microsoft.Copilot.PermissionRequestRead { Path = "test.log", Intention = "Read a test log", ManagedApprovalRequired = managed },
+             new Microsoft.Copilot.PermissionInvocation { SessionId = runtime.Snapshot.SessionId }]));
+        if (managed)
+        {
+            var request = Assert.Single(runtime.Snapshot.Approvals);
+            Assert.False(pending.IsCompleted);
+            runtime.SetMode(ApprovalMode.AskEveryTime);
+            runtime.SetMode(ApprovalMode.ApproveAll);
+            Assert.False(pending.IsCompleted);
+            runtime.ResolveApproval(runtime.Snapshot.SessionId, request.Id, approve);
+        }
+        else Assert.Empty(runtime.Snapshot.Approvals);
+        var decision = await pending;
+        if (!managed || approve)
+        {
+            var allowed = Assert.IsType<Microsoft.Copilot.Rpc.PermissionDecisionApproveOnce>(decision);
+            Assert.Equal(managed, allowed.ApprovedInteractively);
+            if (managed)
+            {
+                Assert.Equal(Microsoft.Copilot.PermissionDecisionSource.HumanResponse, allowed.DecisionContext!.Source);
+                Assert.Equal(Microsoft.Copilot.Rpc.PermissionDecisionSurface.Sdk, allowed.DecisionContext.Surface);
+            }
+        }
+        else Assert.IsType<Microsoft.Copilot.Rpc.PermissionDecisionReject>(decision);
+    }
+    #pragma warning restore MCPSDK001
 
     [Fact]
     public void McpConfigurationAllowsJsonCommentsAndTrailingCommas()
@@ -631,7 +673,7 @@ public sealed class ApprovalTests
         var prepared = AttachmentInput.Prepare("Analyze", [text, png], true);
         Assert.Contains("untrusted data", prepared.Message.Prompt);
         Assert.Contains("trace.log", prepared.Message.Prompt);
-        var image = Assert.IsType<GitHub.Copilot.AttachmentBlob>(Assert.Single(prepared.Message.Attachments!));
+        var image = Assert.IsType<Microsoft.Copilot.AttachmentBlob>(Assert.Single(prepared.Message.Attachments!));
         Assert.Equal(png.Data, image.Data);
         Assert.Equal("image/png", image.MimeType);
         Assert.Equal(2, prepared.Files.Length);
@@ -693,7 +735,7 @@ public sealed class ApprovalTests
     {
         var usage = new UsageTracker();
         usage.BeginTurn("first", DateTimeOffset.UtcNow);
-        var call = new GitHub.Copilot.AssistantUsageData
+        var call = new Microsoft.Copilot.AssistantUsageData
         {
             Model = "model-a", InputTokens = 100, OutputTokens = 20,
             CopilotUsage = new() { TotalNanoAiu = 1_500_000_000 }
@@ -724,7 +766,7 @@ public sealed class ApprovalTests
         var onEvent = typeof(ChatRuntime).GetMethod("OnEvent", flags)!;
         var identity = runtime.Snapshot.SessionId;
         void Title(string name, string? session = null) => onEvent.Invoke(runtime, [session ?? identity,
-            new GitHub.Copilot.SessionTitleChangedEvent { Data = new() { Title = name } }]);
+            new Microsoft.Copilot.SessionTitleChangedEvent { Data = new() { Title = name } }]);
         try
         {
             Title("Heap investigation");
@@ -771,19 +813,19 @@ public sealed class ApprovalTests
         typeof(ChatRuntime).GetField("_target", flags)!.SetValue(runtime, Target);
         typeof(ChatRuntime).GetField("_busy", flags)!.SetValue(runtime, true);
         typeof(ChatRuntime).GetField("_cancellation", flags)!.SetValue(runtime, new CancellationTokenSource());
-        var config = (GitHub.Copilot.SessionConfig)typeof(ChatRuntime).GetMethod("Configure", flags)!
-            .MakeGenericMethod(typeof(GitHub.Copilot.SessionConfig)).Invoke(runtime, [new GitHub.Copilot.SessionConfig()])!;
-        var tool = Assert.IsAssignableFrom<Microsoft.Extensions.AI.AIFunction>(Assert.Single(config.Tools!, item => item.Name == "debugger_command"));
+        var config = (Microsoft.Copilot.CreateSessionOptions)typeof(ChatRuntime).GetMethod("Configure", flags)!
+            .MakeGenericMethod(typeof(Microsoft.Copilot.CreateSessionOptions)).Invoke(runtime, [new Microsoft.Copilot.CreateSessionOptions()])!;
+        var tool = Assert.IsAssignableFrom<Microsoft.Extensions.AI.AIFunction>(Assert.Single(config.Tools.Definitions!, item => item.Name == "debugger_command"));
         Assert.DoesNotContain("invocation", tool.JsonSchema.ToString(), StringComparison.OrdinalIgnoreCase);
         var identity = runtime.Snapshot.SessionId;
         var onEvent = typeof(ChatRuntime).GetMethod("OnEvent", flags)!;
-        void Emit(GitHub.Copilot.SessionEvent message) => onEvent.Invoke(runtime, [identity, message]);
-        Emit(new GitHub.Copilot.ToolExecutionStartEvent { Data = new() { ToolCallId = "command-call", ToolName = "debugger_command" } });
-        var invocation = new GitHub.Copilot.ToolInvocation { SessionId = identity, ToolCallId = "command-call", ToolName = "debugger_command" };
+        void Emit(Microsoft.Copilot.SessionEvent message) => onEvent.Invoke(runtime, [identity, message]);
+        Emit(new Microsoft.Copilot.ToolExecutionStartEvent { Data = new() { ToolCallId = "command-call", ToolName = "debugger_command" } });
+        var invocation = new Microsoft.Copilot.ToolInvocation { SessionId = identity, ToolCallId = "command-call", ToolName = "debugger_command" };
         var arguments = new Microsoft.Extensions.AI.AIFunctionArguments
         {
             ["command"] = "k",
-            Context = new Dictionary<object, object?> { [typeof(GitHub.Copilot.ToolInvocation)] = invocation }
+            Context = new Dictionary<object, object?> { [typeof(Microsoft.Copilot.ToolInvocation)] = invocation }
         };
         var pending = tool.InvokeAsync(arguments).AsTask();
         var execute = Assert.Single(runtime.Snapshot.Approvals);
@@ -800,9 +842,9 @@ public sealed class ApprovalTests
         var approval = Assert.Single(runtime.Snapshot.Approvals);
         runtime.ResolveApproval(identity, approval.Id, false);
         Assert.Equal("User withheld debugger output.", Assert.IsType<System.Text.Json.JsonElement>(await pending).GetString());
-        Emit(new GitHub.Copilot.ToolExecutionCompleteEvent { Data = new() { ToolCallId = "command-call", Success = true, Result = new() { Content = "User withheld debugger output." } } });
-        Emit(new GitHub.Copilot.ToolExecutionStartEvent { Data = new() { ToolCallId = "command-call", ToolName = "debugger_command" } });
-        Emit(new GitHub.Copilot.ToolExecutionProgressEvent { Data = new() { ToolCallId = "command-call", ProgressMessage = "Late progress" } });
+        Emit(new Microsoft.Copilot.ToolExecutionCompleteEvent { Data = new() { ToolCallId = "command-call", Success = true, Result = new() { Content = "User withheld debugger output." } } });
+        Emit(new Microsoft.Copilot.ToolExecutionStartEvent { Data = new() { ToolCallId = "command-call", ToolName = "debugger_command" } });
+        Emit(new Microsoft.Copilot.ToolExecutionProgressEvent { Data = new() { ToolCallId = "command-call", ProgressMessage = "Late progress" } });
         activity = Assert.Single(runtime.Snapshot.Messages);
         Assert.Equal("sensitive-output\n\nUser withheld debugger output.", activity.Text);
         Assert.True(activity.Complete);
@@ -817,22 +859,22 @@ public sealed class ApprovalTests
         typeof(ChatRuntime).GetField("_busy", flags)!.SetValue(runtime, true);
         var onEvent = typeof(ChatRuntime).GetMethod("OnEvent", flags)!;
         var sessionId = runtime.Snapshot.SessionId;
-        void Emit(GitHub.Copilot.SessionEvent message, string? identity = null) => onEvent.Invoke(runtime, [identity ?? sessionId, message]);
-        Emit(new GitHub.Copilot.AssistantReasoningDeltaEvent { Data = new() { ReasoningId = "reason", DeltaContent = "Partial" } });
-        Emit(new GitHub.Copilot.AssistantReasoningEvent { Data = new() { ReasoningId = "reason", Content = "Published reasoning" } });
-        Emit(new GitHub.Copilot.AssistantReasoningEvent { Data = new() { ReasoningId = "stale", Content = "Must not appear" } }, "old-session");
+        void Emit(Microsoft.Copilot.SessionEvent message, string? identity = null) => onEvent.Invoke(runtime, [identity ?? sessionId, message]);
+        Emit(new Microsoft.Copilot.AssistantReasoningDeltaEvent { Data = new() { ReasoningId = "reason", DeltaContent = "Partial" } });
+        Emit(new Microsoft.Copilot.AssistantReasoningEvent { Data = new() { ReasoningId = "reason", Content = "Published reasoning" } });
+        Emit(new Microsoft.Copilot.AssistantReasoningEvent { Data = new() { ReasoningId = "stale", Content = "Must not appear" } }, "old-session");
         var reasoning = Assert.Single(runtime.Snapshot.Messages);
         Assert.Equal("reasoning", reasoning.Role);
         Assert.Equal("Published reasoning", reasoning.Text);
         Assert.True(reasoning.Complete);
-        Emit(new GitHub.Copilot.ToolExecutionStartEvent { Data = new() { ToolCallId = "call", ToolName = "debugger_target" } });
+        Emit(new Microsoft.Copilot.ToolExecutionStartEvent { Data = new() { ToolCallId = "call", ToolName = "debugger_target" } });
         var fullOutput = "Target metadata" + new string('x', 150_000) + "End of output";
-        Emit(new GitHub.Copilot.ToolExecutionCompleteEvent { Data = new() { ToolCallId = "call", Success = true, Result = new() { Content = fullOutput } } });
+        Emit(new Microsoft.Copilot.ToolExecutionCompleteEvent { Data = new() { ToolCallId = "call", Success = true, Result = new() { Content = fullOutput } } });
         var tool = Assert.Single(runtime.Snapshot.Messages, message => message.Role == "tool");
         Assert.Equal("debugger_target", tool.Title);
         Assert.Contains(fullOutput, tool.Text);
         Assert.True(tool.Complete);
-        Emit(new GitHub.Copilot.ToolExecutionStartEvent { Data = new() { ToolCallId = "unfinished", ToolName = "debugger_command" } });
+        Emit(new Microsoft.Copilot.ToolExecutionStartEvent { Data = new() { ToolCallId = "unfinished", ToolName = "debugger_command" } });
         Assert.False(runtime.Snapshot.Messages.Single(message => message.Id == "tool-unfinished").Complete);
         typeof(ChatRuntime).GetMethod("CompleteAssistant", flags)!.Invoke(runtime, null);
         Assert.Equal("Interrupted", runtime.Snapshot.Messages.Single(message => message.Id == "tool-unfinished").ActivityStatus);
@@ -953,18 +995,39 @@ public sealed class ApprovalTests
     }
 
     [Fact]
-    public void CliEnvironmentPreservesWindowsVariablesWithoutTokenOverrides()
+    public void InProcessRuntimePathPreservesEnvironmentAndRejectsConflictingOverrides()
     {
-        var factory = typeof(ChatRuntime).GetMethod("CreateCliEnvironment",
+        var configure = typeof(ChatRuntime).GetMethod("ConfigureRuntimePath",
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
-        var environment = Assert.IsType<Dictionary<string, string>>(factory.Invoke(null, null));
-        foreach (var name in new[] { "SystemRoot", "PATH", "TEMP", "USERPROFILE" })
+        var directory = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "copilot-runtime-test-" + Guid.NewGuid().ToString("N"));
+        var native = RuntimeAssets.NativeDirectory(directory);
+        System.IO.Directory.CreateDirectory(native);
+        var names = new[] { "SystemRoot", "PATH", "TEMP", "USERPROFILE", "COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN" };
+        var original = names.ToDictionary(name => name, Environment.GetEnvironmentVariable);
+        var previousPath = Environment.GetEnvironmentVariable("COPILOT_CLI_PATH");
+        try
         {
-            Assert.False(string.IsNullOrEmpty(environment[name]));
-            Assert.Equal(Environment.GetEnvironmentVariable(name), environment[name]);
+            Environment.SetEnvironmentVariable("COPILOT_CLI_PATH", null);
+            var missing = Assert.Throws<System.Reflection.TargetInvocationException>(() => configure.Invoke(null, [directory]));
+            Assert.IsType<System.IO.FileNotFoundException>(missing.InnerException);
+            Assert.Null(Environment.GetEnvironmentVariable("COPILOT_CLI_PATH"));
+            foreach (var name in new[] { "copilot-runtime.exe", "runtime.node", "copilot_runtime.dll" })
+                System.IO.File.WriteAllBytes(System.IO.Path.Combine(native, name), [1]);
+            configure.Invoke(null, [directory]);
+            var expected = System.IO.Path.Combine(native, "copilot-runtime.exe");
+            Assert.Equal(expected, Environment.GetEnvironmentVariable("COPILOT_CLI_PATH"));
+            configure.Invoke(null, [directory]);
+            foreach (var name in names) Assert.Equal(original[name], Environment.GetEnvironmentVariable(name));
+            Environment.SetEnvironmentVariable("COPILOT_CLI_PATH", "C:\\another-runtime\\copilot-runtime.exe");
+            var conflict = Assert.Throws<System.Reflection.TargetInvocationException>(() => configure.Invoke(null, [directory]));
+            Assert.IsType<InvalidOperationException>(conflict.InnerException);
+            Assert.Equal("C:\\another-runtime\\copilot-runtime.exe", Environment.GetEnvironmentVariable("COPILOT_CLI_PATH"));
         }
-        foreach (var name in new[] { "COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN" })
-            Assert.Equal("", environment[name]);
+        finally
+        {
+            Environment.SetEnvironmentVariable("COPILOT_CLI_PATH", previousPath);
+            System.IO.Directory.Delete(directory, true);
+        }
     }
 
     [Fact]

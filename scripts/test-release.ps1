@@ -31,7 +31,9 @@ try {
         'THIRD-PARTY-NOTICES.md', 'release.json', 'artifacts/package/WinDbgChatView.dll',
         'artifacts/package/WinDbgCopilot.Contracts.dll', 'artifacts/package/WinDbgCopilotChat/web/index.html',
         'artifacts/package/WinDbgCopilotChat/ui/WinDbgCopilot.UI.dll',
-        "artifacts/package/WinDbgCopilotChat/core/runtimes/$rid/native/copilot.exe",
+        "artifacts/package/WinDbgCopilotChat/core/runtimes/$rid/native/copilot-runtime.exe",
+        "artifacts/package/WinDbgCopilotChat/core/runtimes/$rid/native/runtime.node",
+        "artifacts/package/WinDbgCopilotChat/core/runtimes/$rid/native/copilot_runtime.dll",
         'artifacts/package/WinDbgCopilotChat/LICENSE',
         'artifacts/package/WinDbgCopilotChat/third-party-licenses/GitHub-Copilot-CLI-LICENSE.md',
         'artifacts/package/WinDbgCopilotChat/third-party-licenses/Microsoft-WebView2-LICENSE.txt',
@@ -53,5 +55,13 @@ try {
     $reader = [System.IO.StreamReader]::new($metadataEntry.Open())
     try { $metadata = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
     if ($metadata.version -cne $Version -or $metadata.architecture -ne $rid) { throw 'Invalid release metadata.' }
+    foreach ($name in @('copilot-runtime.exe', 'runtime.node', 'copilot_runtime.dll')) {
+        $entry = $zip.GetEntry("artifacts/package/WinDbgCopilotChat/core/runtimes/$rid/native/$name")
+        $stream = $entry.Open()
+        try {
+            $hash = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($stream)).ToLowerInvariant()
+        } finally { $stream.Dispose() }
+        if ($entry.Length -eq 0 -or $metadata.copilotRuntimeSha256.$name -cne $hash) { throw "Invalid runtime hash: $name" }
+    }
 } finally { $zip.Dispose() }
 Write-Host 'Release checks passed: invalid versions, assembly mismatch, checksum, metadata and archive layout.'

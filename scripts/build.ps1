@@ -1,7 +1,7 @@
 #requires -Version 7.4
 [CmdletBinding()]
 param(
-    [string]$CopilotCliBinaryPath,
+    [string]$CopilotRuntimeDirectory,
     [switch]$SkipWebBuild,
     [switch]$SkipWebRestore,
     [switch]$NoRestore,
@@ -20,9 +20,23 @@ $hostProject = Join-Path $root 'src/Bootstrap/Bootstrap.csproj'
 $uiProject = Join-Path $root 'src/WinDbgChatView/WinDbgChatView.csproj'
 $rid = "win-$Architecture"
 $properties = @("-p:Configuration=$Configuration", "-p:Version=$Version")
-if ($CopilotCliBinaryPath) {
-    $binary = (Resolve-Path $CopilotCliBinaryPath).Path
-    $properties += "-p:CopilotCliBinaryPath=$binary"
+if ($CopilotRuntimeDirectory) {
+    $runtimeDirectory = (Resolve-Path $CopilotRuntimeDirectory).Path
+    $packageRoot = [System.IO.Path]::GetFullPath((Join-Path $root 'artifacts/package'))
+    if ($runtimeDirectory -eq $packageRoot -or $runtimeDirectory.StartsWith($packageRoot + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw 'CopilotRuntimeDirectory must be outside artifacts/package, which is recreated by the build.'
+    }
+    if ($runtimeDirectory.StartsWith($root + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase) -and
+        $runtimeDirectory.Substring($root.Length) -match '\\(bin|obj)\\') {
+        throw 'Copy the runtime bundle outside this checkout''s bin/obj directories before packaging; builds can remove their previous runtime assets.'
+    }
+    foreach ($name in @('copilot-runtime.exe', 'runtime.node', 'copilot_runtime.dll')) {
+        $path = Join-Path $runtimeDirectory $name
+        if (!(Test-Path $path -PathType Leaf) -or (Get-Item $path).Length -eq 0) {
+            throw "CopilotRuntimeDirectory must contain a complete matching native runtime bundle: missing $name."
+        }
+    }
+    $properties += '-p:CopilotSkipCliDownload=true'
 }
 if (!$SkipWebBuild) {
     Push-Location (Join-Path $root 'web')
@@ -37,7 +51,7 @@ if (!$SkipWebBuild) {
 if (!(Test-Path (Join-Path $root 'web/dist/index.html'))) { throw 'Build the web assets first.' }
 [string[]]$restoreArguments = if ($NoRestore) { @('--no-restore') } else { @() }
 dotnet test (Join-Path $root 'tests/ChatCore.Tests/ChatCore.Tests.csproj') @properties @restoreArguments -p:CopilotSkipCliDownload=true
-# Tests intentionally omit the CLI. Build distributable outputs afterwards so the SDK target restores it.
+# Tests intentionally omit the runtime. Build distributable outputs afterwards so the SDK target restores it.
 dotnet build $coreProject @properties @restoreArguments
 dotnet build $hostProject @properties @restoreArguments
 $corePath = (dotnet msbuild $coreProject @properties -getProperty:TargetPath).Trim()
@@ -51,6 +65,12 @@ if (Test-Path $package) { Remove-Item $package -Recurse -Force }
 $payload = Join-Path $package 'WinDbgCopilotChat'
 New-Item (Join-Path $payload 'core') -ItemType Directory -Force | Out-Null
 Copy-Item (Join-Path $coreOutput '*') (Join-Path $payload 'core') -Recurse
+if ($CopilotRuntimeDirectory) {
+    $runtimeDestination = Join-Path $payload "core/runtimes/$rid/native"
+    if (Test-Path $runtimeDestination) { Remove-Item $runtimeDestination -Recurse -Force }
+    New-Item $runtimeDestination -ItemType Directory -Force | Out-Null
+    Copy-Item (Join-Path $runtimeDirectory '*') $runtimeDestination -Recurse
+}
 Copy-Item (Join-Path $root 'web/dist') (Join-Path $payload 'web') -Recurse
 foreach ($name in @('WinDbgChatView.dll', 'WinDbgCopilot.Contracts.dll')) {
     Copy-Item (Join-Path $hostOutput $name) $package
@@ -78,8 +98,12 @@ Copy-Item (Join-Path $root 'LICENSE') $payload
 $licenses = Join-Path $payload 'third-party-licenses'
 node (Join-Path $PSScriptRoot 'collect-web-licenses.mjs') $licenses
 Get-ChildItem (Join-Path $root 'third-party-licenses') -File | Copy-Item -Destination $licenses
-$cli = Join-Path $payload "core/runtimes/$rid/native/copilot.exe"
-if (!(Test-Path $cli)) { throw "Packaged Copilot CLI for $rid is missing." }
+foreach ($name in @('copilot-runtime.exe', 'runtime.node', 'copilot_runtime.dll')) {
+    $path = Join-Path $payload "core/runtimes/$rid/native/$name"
+    if (!(Test-Path $path -PathType Leaf) -or (Get-Item $path).Length -eq 0) {
+        throw "Packaged Copilot runtime for $rid is incomplete: missing $name."
+    }
+}
 if (Get-ChildItem $package -Recurse -File | Where-Object { $_.Name -like 'DbgX*.dll' -or $_.Name -in @('Fluent.dll', 'ControlzEx.dll') }) {
     throw 'Host-provided DbgX, Fluent and ControlzEx assemblies must not be packaged.'
 }

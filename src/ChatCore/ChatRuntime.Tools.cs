@@ -1,6 +1,6 @@
 using Contracts;
-using GitHub.Copilot;
-using GitHub.Copilot.Rpc;
+using Microsoft.Copilot;
+using Microsoft.Copilot.Rpc;
 using Microsoft.Extensions.Logging;
 using System.Diagnostics;
 using System.Text.Json;
@@ -94,7 +94,7 @@ public sealed partial class ChatRuntime
         try
         {
             _logger.LogDebug("Expanding the SDK tool allowlist for discovery");
-            await session.Rpc.Options.UpdateAsync(availableTools: new ToolSet().AddBuiltIn("*").AddMcp("*").AddCustom("*"));
+            await session.Rpc.Options.UpdateAsync(tools: new() { AvailableTools = new ToolSet().AddBuiltIn("*").AddMcp("*").AddCustom("*") });
             await session.Rpc.Tools.InitializeAndValidateAsync();
             _logger.LogDebug("SDK tool initialization completed after {ElapsedMilliseconds} ms", stopwatch.ElapsedMilliseconds);
             long statusVersion;
@@ -129,10 +129,10 @@ public sealed partial class ChatRuntime
                 foreach (var server in missingServers)
                 {
                     _logger.LogDebug("Reconnecting MCP server {ServerName}", server);
-                    await session.Rpc.Mcp.DisableAsync(server, timeout.Token);
-                    await session.Rpc.Mcp.EnableAsync(server, timeout.Token);
+                    await session.Rpc.Mcp.DisableAsync(server, cancellationToken: timeout.Token);
+                    await session.Rpc.Mcp.EnableAsync(server, cancellationToken: timeout.Token);
                 }
-                await session.Rpc.Options.UpdateAsync(availableTools: new ToolSet().AddBuiltIn("*").AddMcp("*").AddCustom("*"));
+                await session.Rpc.Options.UpdateAsync(tools: new() { AvailableTools = new ToolSet().AddBuiltIn("*").AddMcp("*").AddCustom("*") });
                 await session.Rpc.Tools.InitializeAndValidateAsync();
                 lock (_sync) statusVersion = _mcpStatusVersion;
                 servers = await session.Rpc.Mcp.ListAsync();
@@ -167,7 +167,7 @@ public sealed partial class ChatRuntime
         {
             try
             {
-                await session.Rpc.Options.UpdateAsync(availableTools: _selectedTools.ToList());
+                await session.Rpc.Options.UpdateAsync(tools: new() { AvailableTools = _selectedTools.ToList() });
                 _logger.LogDebug("Restored SDK tool allowlist to {SelectedToolCount} selected tools", _selectedTools.Count);
             }
             catch (Exception exception)
@@ -351,7 +351,7 @@ public sealed partial class ChatRuntime
             _toolError = null;
         }
         if (reconnect) await ReconnectToolsAsync();
-        else await _session!.Rpc.Options.UpdateAsync(availableTools: _selectedTools.ToList());
+        else await _session!.Rpc.Options.UpdateAsync(tools: new() { AvailableTools = _selectedTools.ToList() });
     });
 
     private async Task ChangeToolsAsync(string operation, Func<Task> change)
@@ -404,8 +404,8 @@ public sealed partial class ChatRuntime
         _session = null;
         if (previous is not null) await previous.DisposeAsync();
         _session = resume
-            ? await _client!.ResumeSessionAsync(_sessionId, Configure(new ResumeSessionConfig { Model = _model }))
-            : await _client!.CreateSessionAsync(Configure(new SessionConfig { SessionId = _sessionId, Model = _model }));
+            ? await _client!.ResumeSessionAsync(_sessionId, Configure(new ResumeSessionOptions { Model = _model, ContinuePendingWork = false }))
+            : await _client!.CreateSessionAsync(Configure(new CreateSessionOptions { SessionId = _sessionId, Model = _model }));
         var identity = _sessionId;
         _subscription = _session.On<SessionEvent>(message => OnSessionEvent(generation, identity, message));
         await DiscoverSessionToolsAsync();
@@ -436,14 +436,25 @@ public sealed partial class ChatRuntime
         lock (_sync)
         {
             if (!_busy || _status == "Updating tools" || !_toolConfigurationValid || _cancellation is null || _cancellation.IsCancellationRequested || invocation.SessionId != _sessionId)
-                return new() { Kind = "denied-by-rules" };
+                return PermissionDecision.Reject();
             token = _cancellation.Token;
         }
         try
         {
-            var approved = await _approvals.RequestAsync("permission", JsonSerializer.Serialize(request, request.GetType()), token);
-            return new() { Kind = approved && !token.IsCancellationRequested ? "approved" : "denied-by-rules" };
+            var approved = await _approvals.RequestAsync("permission", JsonSerializer.Serialize(request, request.GetType()), token,
+                allowAutomatic: request.ManagedApprovalRequired != true);
+            if (!approved || token.IsCancellationRequested) return PermissionDecision.Reject();
+            return new PermissionDecisionApproveOnce
+            {
+                ApprovedInteractively = request.ManagedApprovalRequired == true,
+                DecisionContext = request.ManagedApprovalRequired == true ? new()
+                {
+                    Source = PermissionDecisionSource.HumanResponse,
+                    ResponseCapability = PermissionResponseCapability.Interactive,
+                    Surface = PermissionDecisionSurface.Sdk
+                } : null
+            };
         }
-        catch (OperationCanceledException) { return new() { Kind = "denied-by-rules" }; }
+        catch (OperationCanceledException) { return PermissionDecision.Reject(); }
     }
 }

@@ -5,10 +5,10 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <EnableDynamicLoading>true</EnableDynamicLoading>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
-    <NoWarn>$(NoWarn);GHCP001</NoWarn>
+    <NoWarn>$(NoWarn);MCPSDK001</NoWarn>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../Contracts/Contracts.csproj" />
-    <PackageReference Include="GitHub.Copilot.SDK" Version="1.0.13" />
+    <PackageReference Include="Microsoft.Copilot.SDK" Version="2.0.7" />
   </ItemGroup>
 </Project>

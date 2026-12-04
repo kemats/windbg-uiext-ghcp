@@ -1,9 +1,10 @@
 The following redistributed .NET packages are licensed under the MIT License:
 
-- GitHub.Copilot.SDK — Copyright (c) Microsoft Corporation. All rights reserved.
+- Microsoft.Copilot.SDK — Copyright (c) Microsoft Corporation. All rights reserved.
 - Microsoft.Extensions.AI.Abstractions — Copyright (c) .NET Foundation and Contributors.
 - Microsoft.Extensions.DependencyInjection.Abstractions — Copyright (c) .NET Foundation and Contributors.
 - Microsoft.Extensions.Logging.Abstractions — Copyright (c) .NET Foundation and Contributors.
+- System.Diagnostics.DiagnosticSource — Copyright (c) .NET Foundation and Contributors.
 
 MIT License
 

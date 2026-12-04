@@ -5,16 +5,16 @@ namespace ChatCore;
 public sealed class ApprovalGate
 {
     private readonly object _sync = new();
-    private readonly Dictionary<string, (ApprovalRequest Request, TaskCompletionSource<bool> Completion)> _pending = [];
+    private readonly Dictionary<string, (ApprovalRequest Request, TaskCompletionSource<bool> Completion, bool AllowAutomatic)> _pending = [];
     public event Action? Changed;
     public ApprovalRequest[] Pending { get { lock (_sync) return _pending.Values.Select(item => item.Request).ToArray(); } }
 
-    public async Task<bool> RequestAsync(string kind, string text, CancellationToken cancellationToken)
+    public async Task<bool> RequestAsync(string kind, string text, CancellationToken cancellationToken, bool allowAutomatic = true)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var request = new ApprovalRequest(Guid.NewGuid().ToString("N"), kind, text);
         var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        lock (_sync) _pending.Add(request.Id, (request, completion));
+        lock (_sync) _pending.Add(request.Id, (request, completion, allowAutomatic));
         using var registration = cancellationToken.Register(() => Resolve(request.Id, false));
         Changed?.Invoke();
         try { return await completion.Task.ConfigureAwait(false); }
@@ -30,6 +30,15 @@ public sealed class ApprovalGate
         lock (_sync)
         {
             return _pending.Remove(id, out var item) && item.Completion.TrySetResult(approved);
+        }
+    }
+
+    public void ApproveAutomatic()
+    {
+        lock (_sync)
+        {
+            foreach (var id in _pending.Where(item => item.Value.AllowAutomatic).Select(item => item.Key).ToArray())
+                if (_pending.Remove(id, out var item)) item.Completion.TrySetResult(true);
         }
     }
 

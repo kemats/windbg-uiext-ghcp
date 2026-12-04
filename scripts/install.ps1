@@ -11,8 +11,15 @@ Get-ChildItem $source -File -Filter '*.dll' | ForEach-Object {
 }
 $runtimeRoot = Join-Path $source 'WinDbgCopilotChat/core/runtimes'
 $packageRids = @(Get-ChildItem $runtimeRoot -Directory -ErrorAction SilentlyContinue | Where-Object {
-    $_.Name -in @('win-x64', 'win-arm64') -and (Test-Path (Join-Path $_.FullName 'native/copilot.exe') -PathType Leaf)
+    $_.Name -in @('win-x64', 'win-arm64') -and (Test-Path (Join-Path $_.FullName 'native/copilot_runtime.dll') -PathType Leaf)
 } | Select-Object -ExpandProperty Name)
+if ($packageRids.Count -ne 1) { throw 'Rebuild a package containing one supported in-process Copilot runtime.' }
+foreach ($name in @('copilot-runtime.exe', 'runtime.node', 'copilot_runtime.dll')) {
+    $path = Join-Path $runtimeRoot "$($packageRids[0])/native/$name"
+    if (!(Test-Path $path -PathType Leaf) -or (Get-Item $path).Length -eq 0) {
+        throw "Packaged Copilot runtime is incomplete: missing $name. Rebuild first."
+    }
+}
 if ($packageRids.Count -eq 1) {
     $osRid = "win-$([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant())"
     if ($packageRids[0] -ne $osRid) {

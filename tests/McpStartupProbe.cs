@@ -1,14 +1,16 @@
 #:sdk Microsoft.NET.Sdk.Web
 #:project ../src/ChatCore/ChatCore.csproj
 #:property CopilotSkipCliDownload=true
-#:property NoWarn=GHCP001
+#:property TargetFramework=net10.0
+#:property NuGetLockFilePath=$(MSBuildProjectDirectory)\packages.lock.json
+#:property NoWarn=MCPSDK001
 #:property PublishAot=false
 #:property JsonSerializerIsReflectionEnabledByDefault=true
 using ChatCore;
-using GitHub.Copilot;
-using GitHub.Copilot.Rpc;
+using Microsoft.Copilot;
+using Microsoft.Copilot.Rpc;
 using System.Reflection;
-using System.Runtime.InteropServices;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 
 var scenario = args.SingleOrDefault() ?? "delayed";
@@ -40,30 +42,44 @@ var directory = Path.Combine(Path.GetTempPath(), "windbg-mcp-startup-" + Guid.Ne
 Directory.CreateDirectory(directory);
 try
 {
-    var environment = Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>()
-        .ToDictionary(entry => (string)entry.Key, entry => (string)entry.Value!, StringComparer.OrdinalIgnoreCase);
-    environment["COPILOT_HOME"] = directory;
-    foreach (var name in new[] { "GH_TOKEN", "GITHUB_TOKEN", "COPILOT_GITHUB_TOKEN" }) environment[name] = "";
+    Environment.SetEnvironmentVariable("COPILOT_HOME", directory);
+    Environment.SetEnvironmentVariable("COPILOT_TELEMETRY_DISABLED", "true");
+    foreach (var name in new[] { "GH_TOKEN", "GITHUB_TOKEN", "COPILOT_GITHUB_TOKEN", "COPILOT_CLI_PATH" })
+        Environment.SetEnvironmentVariable(name, null);
     await using var runtime = new ChatRuntime();
     const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Instance;
     void Set(string name, object value) => typeof(ChatRuntime).GetField(name, flags)!.SetValue(runtime, value);
-    var architecture = RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant();
+    var root = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(SourceFile())!, ".."));
+    var core = Path.Combine(root, "artifacts", "package", "WinDbgCopilotChat", "core");
+    typeof(ChatRuntime).GetMethod("ConfigureRuntimePath", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, [core]);
     var client = new CopilotClient(new CopilotClientOptions
     {
-        UseLoggedInUser = false, BaseDirectory = directory, WorkingDirectory = directory, Environment = environment,
-        Connection = RuntimeConnection.ForStdio(path: Path.GetFullPath($"../artifacts/package/WinDbgCopilotChat/core/runtimes/win-{architecture}/native/copilot.exe"))
+        Mode = CopilotClientMode.CodingAgent,
+        GitHub = new() { UseLoggedInUser = false },
+        Runtime = RuntimeConnection.ForInProcess(baseDirectory: directory)
     });
     Set("_client", client);
     await client.StartAsync();
     var definitions = new Dictionary<string, McpServerConfig>
     { ["local-probe"] = new McpHttpServerConfig { Url = app.Urls.Single() + "/mcp", Tools = ["*"], Timeout = 15000 } };
-    var session = await client.CreateSessionAsync(new SessionConfig
+    var session = await client.CreateSessionAsync(new CreateSessionOptions
     {
-        Model = "probe", Provider = new GitHub.Copilot.ProviderConfig { Type = "openai", BaseUrl = "http://127.0.0.1:1", ApiKey = "unused-probe-key" },
+        Model = "local/probe",
+        Inference = new()
+        {
+            Providers = [new Microsoft.Copilot.NamedProviderConfig { Name = "local", Type = "openai", BaseUrl = "http://127.0.0.1:1", ApiKey = "unused-probe-key" }],
+            Models = [new Microsoft.Copilot.ProviderModelConfig { Provider = "local", Id = "probe", ModelId = "gpt-4o" }]
+        },
+        GitHub = new() { Capi = new() { Enabled = false }, FetchManagedSettings = false },
         WorkingDirectory = directory, ConfigDirectory = directory, EnableConfigDiscovery = false,
-        EnableFileHooks = false, EnableSkills = false, DisabledSkills = ["*"], SkipCustomInstructions = true,
-        McpOAuthTokenStorage = McpOAuthTokenStorageMode.InMemory, AvailableTools = ["view"], McpServers = definitions,
-        OnPermissionRequest = (_, _) => Task.FromResult(new PermissionDecision { Kind = "denied-by-rules" })
+        Hooks = new() { EnableRepositoryHooks = false },
+        Skills = new() { Enabled = false, DisabledSkills = ["*"] },
+        Instructions = new() { SkipCustomInstructions = true },
+        Extensions = new() { Enabled = false },
+        State = new() { EnableCrossSessionStore = false, Memory = new Microsoft.Copilot.MemoryConfiguration { Enabled = false } },
+        Mcp = new() { OauthTokenStorage = McpOAuthTokenStorageMode.InMemory, Servers = definitions },
+        Tools = new() { AvailableTools = ["view"] },
+        Permissions = new() { OnRequest = (_, _) => Task.FromResult<PermissionDecision>(PermissionDecision.Reject()) }
     });
     Set("_session", session);
     Set("_mcpDefinitions", definitions);
@@ -99,8 +115,9 @@ try
         await session.Rpc.Tools.InitializeAndValidateAsync();
         var active = await session.Rpc.Tools.GetCurrentMetadataAsync();
         if (active.Tools!.Any(tool => tool.McpServerName is not null)) throw new InvalidOperationException("MCP allowlist was not restored.");
-        Console.WriteLine($"PASS: {scenario}; picker tools={tools.Length}; no synthetic events, user credentials, model calls or tool execution; allowlist restored.");
+        Console.WriteLine($"PASS: {scenario}; in-process runtime; picker tools={tools.Length}; no synthetic events, user credentials, model calls or tool execution; allowlist restored.");
     }
+
     finally { lifecycle.Release(); }
 }
 finally
@@ -108,3 +125,5 @@ finally
     await app.StopAsync();
     Directory.Delete(directory, true);
 }
+
+static string SourceFile([CallerFilePath] string path = "") => path;

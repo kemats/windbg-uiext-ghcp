@@ -1,5 +1,5 @@
 using Contracts;
-using GitHub.Copilot;
+using Microsoft.Copilot;
 
 namespace ChatCore;
 

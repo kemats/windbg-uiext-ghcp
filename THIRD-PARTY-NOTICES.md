@@ -7,7 +7,7 @@ The project source is licensed under the repository's MIT License. Dependencies 
 | Microsoft.Debugging.Platform.DbgX | NuGet package `dbgx_license.txt`; Microsoft terms. DbgX binaries are not redistributed by this build. |
 | Fluent.Ribbon | MIT; compile-time reference to WinDbg-provided Fluent controls. Fluent and ControlzEx binaries are not redistributed by this build. |
 | Microsoft.Web.WebView2 | Microsoft WebView2 NuGet license and Evergreen Runtime terms |
-| GitHub.Copilot.SDK and redistributed Microsoft.Extensions assemblies | MIT |
+| Microsoft.Copilot.SDK and redistributed Microsoft.Extensions assemblies | MIT |
 | GitHub Copilot CLI | Platform npm package `LICENSE.md`; separate product/subscription terms |
 | Bundled web production dependencies | MIT, ISC, BSD-3-Clause, Apache-2.0, EPL-2.0, OFL-1.1, Unlicense, or an available alternative license as recorded in `web/package-lock.json` |
 | elkjs (via Mermaid) | EPL-2.0; license text and source-code availability notice are included in `third-party-licenses` |

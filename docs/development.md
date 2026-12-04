@@ -25,17 +25,14 @@ Stop Vite preview, development, and test watchers before a clean build. On Windo
 
 ## Dependency acquisition
 
-If the SDK's Copilot runtime download fails, obtain the required architecture-specific npm package with normal TLS validation and pass its executable explicitly:
+The SDK pins and downloads the complete native runtime bundle, verifying the release archive checksum. For an approved release mirror:
 
 ```powershell
-$cliVersion = (dotnet msbuild ./src/ChatCore/ChatCore.csproj -getProperty:CopilotCliVersion).Trim()
-$architecture = [System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString().ToLowerInvariant()
-$cliPackage = "@github/copilot-win32-$architecture"
-npm install --prefix artifacts/cli --ignore-scripts --no-audit --no-fund "$cliPackage@$cliVersion"
-./scripts/build.ps1 -CopilotCliBinaryPath "./artifacts/cli/node_modules/$cliPackage/copilot.exe"
+$env:COPILOT_CLI_DOWNLOAD_BASE_URL = 'https://approved-mirror.example/copilot-cli/releases/download'
+./scripts/build.ps1
 ```
 
-Verify that the downloaded runtime is compatible with the referenced SDK. Package metadata and the executable's reported version are not always identical.
+For offline packaging, use `./scripts/build.ps1 -CopilotRuntimeDirectory 'C:\approved-runtime\native'` with the complete matching native output directory copied from an approved SDK build for the same architecture. Keep that copy outside this checkout's `bin`/`obj` directories and `artifacts/package`, which builds may clean. This replaces the former executable-only `-CopilotCliBinaryPath` option. Preserve all supporting files and directories, including `copilot-runtime.exe`, `runtime.node`, `copilot_runtime.dll`, and native authentication dependencies. The build rejects missing/empty entrypoint assets; startup protocol and architecture compatibility still require validation. An executable-only SDK override is not sufficient for this extension's in-process hosting.
 
 On managed devices, use approved NuGet and npm feeds. The repository does not override local feed policy. An approved NuGet restore can be separated from the build:
 
@@ -44,7 +41,7 @@ dotnet restore windbg-uiext-ghcp.slnx --locked-mode
 ./scripts/build.ps1 -NoRestore
 ```
 
-An explicit `--source` or `--configfile` can be supplied without committing organization-specific endpoints or credentials. `-NoRestore` skips only NuGet restoration; frontend installation and the SDK runtime download retain their own configuration. Use `-CopilotCliBinaryPath` for a runtime acquired through another approved channel.
+An explicit `--source` or `--configfile` can be supplied without committing organization-specific endpoints or credentials. `-NoRestore` skips only NuGet restoration; frontend installation and the SDK runtime download retain their own configuration. Use `-CopilotRuntimeDirectory` for a complete runtime acquired through another approved channel.
 
 ## F5 in VS Code
 

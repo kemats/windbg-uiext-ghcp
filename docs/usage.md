@@ -10,7 +10,9 @@ Sign-in uses an installed official GitHub Copilot CLI. The SDK's bundled runtime
 
 Authentication runs in a visible PowerShell console using the CLI's device-code flow. Follow the instructions in that window and use **Use a different account** on GitHub's account-selection page when switching accounts. Closing only the browser does not cancel the CLI; close or cancel the console to abort. A clipboard-copy warning does not by itself mean authentication failed.
 
-The extension keeps its Copilot home under `%LOCALAPPDATA%\WinDbgCopilotChat\runtime`. Device codes and tokens do not cross the JavaScript bridge. Child processes ignore inherited `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, and `GITHUB_TOKEN` overrides so the selected CLI login is used. Do not paste tokens into chat.
+The extension keeps its Copilot home under `%LOCALAPPDATA%\WinDbgCopilotChat\runtime`. Device codes and tokens do not cross the JavaScript bridge. The in-process SDK uses standard authentication precedence, including inherited `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, and `GITHUB_TOKEN` overrides. These can take precedence over the CLI-selected account; to use CLI account switching, remove the overrides before starting WinDbg. The extension does not clear or change these token variables. Do not paste tokens into chat.
+
+The native Copilot runtime now runs inside WinDbg. Restart WinDbg after updating the extension; reconnecting chat cannot replace an already-loaded native runtime. The extension sets `COPILOT_CLI_PATH` only within the WinDbg process to find its bundled runtime. An existing override to a different runtime produces an explicit connection error; remove that override and restart WinDbg. No user or system environment setting is written.
 
 Switching accounts starts a fresh Ask session but retains local history. The history directory is shared by accounts on the same Windows profile, so account switching is not a history-isolation boundary. The extension does not provide credential deletion.
 
@@ -55,7 +57,7 @@ Text is submitted as explicitly labeled untrusted file data. Images use inline b
 
 The wrench in the composer opens the tool picker. Only `debugger_command` and `debugger_target` are selected initially. Additional SDK built-ins and explicitly configured MCP tools are opt-in. Selection is shared across this extension's chats and saved in `%LOCALAPPDATA%\WinDbgCopilotChat\tools.json`.
 
-`debugger_target` reads current target metadata without executing a debugger command and returns it automatically. In **Ask every time** mode, `debugger_command` requires separate execution and output-sharing approvals. Other enabled tools require approval before execution and send approved results directly to Copilot. **Approve all** authorizes these operations until the mode is changed.
+`debugger_target` reads current target metadata without executing a debugger command and returns it automatically. In **Ask every time** mode, `debugger_command` requires separate execution and output-sharing approvals. Other enabled tools require approval before execution and send approved results directly to Copilot. **Approve all** authorizes these operations until the mode is changed, except SDK requests explicitly marked as requiring individual approval by managed policy.
 
 Use **Open mcp.json** to edit the active configuration, then **Reload tools**. The extension checks `%LOCALAPPDATA%\WinDbgCopilotChat\mcp.json` first and `%APPDATA%\Code\User\mcp.json` second unless a choice was previously saved. Missing files are created with an empty `servers` object; existing files are never overwritten. Opening a file does not reload it or connect servers.
 

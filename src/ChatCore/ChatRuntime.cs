@@ -1,6 +1,6 @@
 using Contracts;
-using GitHub.Copilot;
-using GitHub.Copilot.Rpc;
+using Microsoft.Copilot;
+using Microsoft.Copilot.Rpc;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
 using System.Text.Json;
@@ -10,6 +10,7 @@ namespace ChatCore;
 
 public sealed partial class ChatRuntime : IChatRuntime
 {
+    private static readonly object RuntimePathLock = new();
     private readonly object _sync = new();
     private readonly SemaphoreSlim _lifecycle = new(1, 1);
     private readonly ApprovalGate _approvals = new();
@@ -62,7 +63,7 @@ public sealed partial class ChatRuntime : IChatRuntime
     {
         bool automatic;
         lock (_sync) automatic = _mode == ApprovalMode.ApproveAll && _status != "Running command";
-        if (automatic) foreach (var approval in _approvals.Pending) _approvals.Resolve(approval.Id, true);
+        if (automatic) _approvals.ApproveAutomatic();
         Publish();
     }
     private void Publish()
@@ -80,14 +81,17 @@ public sealed partial class ChatRuntime : IChatRuntime
         _store = new SessionStore(Path.Combine(directory, "chat-history"));
         _sessions = _store.List();
         LoadToolPreferences();
+        ConfigureRuntimePath(Path.GetDirectoryName(typeof(ChatRuntime).Assembly.Location)!);
         _client = new CopilotClient(new CopilotClientOptions
         {
-            UseLoggedInUser = true, BaseDirectory = directory, WorkingDirectory = directory,
-            Logger = new ChatLogger(_logSink, "GitHub.Copilot.SDK"),
-            LogLevel = ChatLogger.ToCopilotLevel(_logSink.MinimumLevel),
-            Environment = CreateCliEnvironment(),
-            Connection = RuntimeConnection.ForStdio(
-                path: Path.Combine(RuntimeAssets.NativeDirectory(Path.GetDirectoryName(typeof(ChatRuntime).Assembly.Location)!), "copilot.exe"))
+            Mode = CopilotClientMode.CodingAgent,
+            Runtime = RuntimeConnection.ForInProcess(baseDirectory: directory),
+            GitHub = new() { UseLoggedInUser = true },
+            Observability = new()
+            {
+                Logger = new ChatLogger(_logSink, "Microsoft.Copilot.SDK"),
+                LogLevel = ChatLogger.ToCopilotLevel(_logSink.MinimumLevel)
+            }
         });
         _logger.LogInformation("Starting Copilot SDK client");
         await _client.StartAsync();
@@ -97,7 +101,7 @@ public sealed partial class ChatRuntime : IChatRuntime
         lock (_sync) _models = models.Select(model => new ModelOption(model.Id, model.Name,
             model.Capabilities?.Limits?.MaxContextWindowTokens, model.Capabilities?.Limits?.MaxPromptTokens,
             model.Capabilities?.Supports?.Vision, model.SupportedReasoningEfforts?.ToArray(),
-            model.DefaultReasoningEffort, model.Billing?.Multiplier, model.Policy?.State,
+            model.DefaultReasoningEffort, model.Billing?.Multiplier, model.Policy?.State.ToString(),
             model.Billing?.TokenPrices is { } prices ? new ModelPrices(prices.BatchSize, prices.InputPrice,
                 prices.OutputPrice, prices.CacheReadPrice, prices.CacheWritePrice) : null)).ToArray();
         if (_sessions.Length > 0)
@@ -111,13 +115,25 @@ public sealed partial class ChatRuntime : IChatRuntime
     public Task NewChatAsync(string? model) => SwitchSessionAsync(model, null);
     public Task ResumeAsync(string sessionId) => SwitchSessionAsync(null, sessionId);
 
-    internal static Dictionary<string, string> CreateCliEnvironment()
+    internal static void ConfigureRuntimePath(string coreDirectory)
     {
-        var environment = Environment.GetEnvironmentVariables()
-            .Cast<System.Collections.DictionaryEntry>()
-            .ToDictionary(entry => (string)entry.Key, entry => (string)entry.Value!, StringComparer.OrdinalIgnoreCase);
-        foreach (var name in new[] { "COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN" }) environment[name] = "";
-        return environment;
+        var native = RuntimeAssets.NativeDirectory(coreDirectory);
+        var entrypoint = Path.GetFullPath(Path.Combine(native, "copilot-runtime.exe"));
+        foreach (var name in new[] { "copilot-runtime.exe", "runtime.node", "copilot_runtime.dll" })
+        {
+            var path = Path.Combine(native, name);
+            if (!File.Exists(path) || new FileInfo(path).Length == 0)
+                throw new FileNotFoundException("The in-process Copilot runtime is incomplete. Rebuild and reinstall the extension.", path);
+        }
+        lock (RuntimePathLock)
+        {
+            var configured = Environment.GetEnvironmentVariable("COPILOT_CLI_PATH");
+            if (!string.IsNullOrEmpty(configured) &&
+                !string.Equals(configured, entrypoint, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("COPILOT_CLI_PATH points to another runtime. Remove the override and restart WinDbg to use this extension's bundled runtime.");
+            // The SDK otherwise searches WinDbg's base directory, not this isolated assembly's directory.
+            Environment.SetEnvironmentVariable("COPILOT_CLI_PATH", entrypoint);
+        }
     }
 
     private async Task SwitchSessionAsync(string? model, string? resumeId)
@@ -135,8 +151,8 @@ public sealed partial class ChatRuntime : IChatRuntime
             var client = _client ?? throw new InvalidOperationException("Not connected");
             var selectedModel = saved?.Model ?? model ?? _model ?? "auto";
             var next = saved?.HasConversation != true
-                ? await client.CreateSessionAsync(Configure(new SessionConfig { SessionId = identity, Model = selectedModel }))
-                : await client.ResumeSessionAsync(identity, Configure(new ResumeSessionConfig { Model = selectedModel }));
+                ? await client.CreateSessionAsync(Configure(new CreateSessionOptions { SessionId = identity, Model = selectedModel }))
+                : await client.ResumeSessionAsync(identity, Configure(new ResumeSessionOptions { Model = selectedModel, ContinuePendingWork = false }));
             _subscription?.Dispose();
             if (_session is not null) await _session.DisposeAsync();
             _session = next;
@@ -162,14 +178,14 @@ public sealed partial class ChatRuntime : IChatRuntime
         finally { _lifecycle.Release(); }
     }
 
-    private T Configure<T>(T config) where T : SessionConfigBase
+    private T Configure<T>(T config) where T : SessionOptionsBase
     {
         var directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WinDbgCopilotChat", "runtime");
-        config.Streaming = true;
+        config.Events.Streaming = true;
         config.WorkingDirectory = directory;
         config.ConfigDirectory = directory;
-        config.AvailableTools = _selectedTools.ToList();
-        config.Tools = [CopilotTool.DefineTool(ExecuteDebuggerAsync, factoryOptions: new AIFunctionFactoryOptions
+        config.Tools.AvailableTools = _selectedTools.ToList();
+        config.Tools.Definitions = [CopilotTool.DefineTool(ExecuteDebuggerAsync, factoryOptions: new AIFunctionFactoryOptions
             {
                 Name = "debugger_command",
                 Description = "Execute a WinDbg command on the current stopped target. Ask mode confirms execution and sharing; Approve all authorizes both."
@@ -178,17 +194,19 @@ public sealed partial class ChatRuntime : IChatRuntime
             {
                 Name = "debugger_target", Description = "Get the current target type, running state and processor architectures. Does not execute debugger commands."
             })];
-        config.McpServers = _mcpDefinitions.Where(item => _enabledServers.Contains(item.Key)).ToDictionary();
-        config.McpOAuthTokenStorage = McpOAuthTokenStorageMode.Persistent;
-        config.SkillDirectories = [];
-        config.DisabledSkills = ["*"];
+        config.Mcp.Servers = _mcpDefinitions.Where(item => _enabledServers.Contains(item.Key)).ToDictionary();
+        config.Mcp.OauthTokenStorage = McpOAuthTokenStorageMode.Persistent;
+        config.Skills.Directories = [];
+        config.Skills.DisabledSkills = ["*"];
         config.EnableConfigDiscovery = false;
-        config.EnableFileHooks = false;
-        config.EnableSkills = false;
-        config.SkipCustomInstructions = true;
-        config.Memory = new MemoryConfiguration { Enabled = false };
-        config.OnPermissionRequest = ApprovePermissionAsync;
-        config.Hooks = new SessionHooks
+        config.Hooks.EnableRepositoryHooks = false;
+        config.Skills.Enabled = false;
+        config.Instructions.SkipCustomInstructions = true;
+        config.State.Memory = new Microsoft.Copilot.MemoryConfiguration { Enabled = false };
+        config.Extensions.Enabled = false;
+        config.Agents.IncludedBuiltInAgents = [];
+        config.Permissions.OnRequest = ApprovePermissionAsync;
+        config.Hooks.Handlers = new SessionHooks
         {
             OnPreToolUse = ApproveToolAsync
         };
